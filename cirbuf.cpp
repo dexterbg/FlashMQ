@@ -25,6 +25,8 @@ CirBuf::CirBuf(size_t size) :
     if (size == 0)
         return;
 
+    assert(isPowerOfTwo(size));
+
     buf = (char*)malloc(size);
 
     if (buf == NULL)
@@ -82,6 +84,10 @@ char *CirBuf::tailPtr()
 void CirBuf::advanceHead(uint32_t n)
 {
     assert(n <= freeSpace());
+
+    if (n > freeSpace())
+        throw std::runtime_error("Trying to advance buffer head more then there bytes free are in the buffer.");
+
     head = (head + n) & (size -1);
     assert(tail != head); // Putting things in the buffer must never end on tail, because tail == head == empty.
 }
@@ -89,45 +95,52 @@ void CirBuf::advanceHead(uint32_t n)
 void CirBuf::advanceTail(uint32_t n)
 {
     assert(n <= usedBytes());
+
+    if (n > usedBytes())
+        throw std::runtime_error("Trying to advance buffer tail more then there bytes used are in the buffer.");
+
     tail = (tail + n) & (size -1);
 }
 
 char CirBuf::peakAhead(uint32_t offset) const
 {
-    int b = buf[(tail + offset) & (size - 1)];
+    assert(offset < usedBytes());
+
+    if (offset >= usedBytes())
+        throw std::runtime_error("Trying to peek more bytes then there are in the buffer.");
+
+    char b = buf[(tail + offset) & (size - 1)];
     return b;
 }
 
-void CirBuf::ensureFreeSpace(size_t n, const size_t max)
+void CirBuf::ensureFreeSpace(const size_t n, const size_t max)
 {
     if (n <= freeSpace())
         return;
 
-    if (size >= 2147483648)
-    {
-        throw std::runtime_error("Trying to exceed circular buffer beyond its 2 GB limit.");
-    }
-
     const size_t _usedBytes = usedBytes();
 
-    int mul = 1;
+    size_t mul = 1;
 
     while((mul * size - _usedBytes - 1) < n && (mul*size) < max)
     {
         mul = mul << 1;
     }
 
-    doubleSize(mul);
+    doubleCapacity(mul);
 }
 
-void CirBuf::doubleSize(uint factor)
+void CirBuf::doubleCapacity(uint factor)
 {
     if (factor == 1)
         return;
 
     assert(isPowerOfTwo(factor));
 
-    uint newSize = size * factor;
+    if ((static_cast<size_t>(size) * factor) > 2147483648)
+        throw std::runtime_error("Trying to exceed circular buffer beyond its 2 GB limit.");
+
+    uint32_t newSize = size * factor;
     char *newBuf = (char*)realloc(buf, newSize);
 
     if (newBuf == NULL)
@@ -138,7 +151,7 @@ void CirBuf::doubleSize(uint factor)
     memset(&newBuf[size], 68, newSize - size);
 #endif
 
-    uint maxRead = maxReadSize();
+    uint32_t maxRead = maxReadSize();
     buf = newBuf;
 
     if (head < tail)
@@ -161,12 +174,12 @@ void CirBuf::doubleSize(uint factor)
     primedForSizeReset = false;
 }
 
-uint32_t CirBuf::getSize() const
+uint32_t CirBuf::getCapacity() const
 {
     return size;
 }
 
-void CirBuf::resetSizeIfEligable(size_t size)
+void CirBuf::resetCapacityIfEligable(size_t size)
 {
     // Ensuring the reset will only happen the second time the timer event hits.
     if (!primedForSizeReset)
@@ -178,10 +191,10 @@ void CirBuf::resetSizeIfEligable(size_t size)
     if (usedBytes() > 0)
         return;
 
-    resetSize(size);
+    resetCapacity(size);
 }
 
-void CirBuf::resetSize(size_t newSize)
+void CirBuf::resetCapacity(size_t newSize)
 {
     assert(usedBytes() == 0);
     primedForSizeReset = false;
@@ -212,11 +225,26 @@ void CirBuf::reset()
 #endif
 }
 
-// When you know the data you want to write fits in the buffer, use this.
+void CirBuf::write(uint8_t b)
+{
+    ensureFreeSpace(1);
+    buf[head] = b;
+    advanceHead(1);
+}
+
+void CirBuf::write(uint8_t b, uint8_t b2)
+{
+    ensureFreeSpace(2);
+    buf[head] = b;
+    advanceHead(1);
+    buf[head] = b2;
+    advanceHead(1);
+}
+
 void CirBuf::write(const void *buf, size_t count)
 {
-    assert(count <= freeSpace());
     assert(size > 0);
+    ensureFreeSpace(count);
 
     ssize_t len_left = count;
     size_t src_i = 0;
@@ -234,26 +262,42 @@ void CirBuf::write(const void *buf, size_t count)
     assert(src_i == count);
 }
 
-// When you know 'count' bytes are present and you want to read them into buf
-void CirBuf::read(void *buf, const size_t count)
+std::vector<char> CirBuf::peekAllToVector()
 {
-    assert(count <= usedBytes());
+    const uint32_t tail_org = tail;
+    std::vector<char> result = readAllToVector();
+    tail = tail_org;
+    return result;
+}
+
+std::vector<char> CirBuf::readToVector(const uint32_t max)
+{
     assert(size > 0);
 
-    char *_buf = static_cast<char*>(buf);
-    int i = 0;
-    ssize_t _packet_len = count;
-    while (_packet_len > 0)
+    uint32_t bytes_left = std::min<uint32_t>(max, usedBytes());
+    std::vector<char> result(bytes_left);
+
+    int guard = 0;
+    auto pos = result.begin();
+    while (bytes_left > 0 && guard++ < 10)
     {
-        const int readlen = std::min<ssize_t>(maxReadSize(), _packet_len);
-        assert(readlen > 0);
-        std::memcpy(&_buf[i], tailPtr(), readlen);
+        const uint32_t readlen = std::min<uint32_t>(maxReadSize(), bytes_left);
+        assert(readlen <= maxReadSize());
+        std::copy(tailPtr(), tailPtr() + readlen, pos);
         advanceTail(readlen);
-        i += readlen;
-        _packet_len -= readlen;
+        pos += readlen;
+        bytes_left -= readlen;
     }
-    assert(_packet_len == 0);
-    assert(i == static_cast<int>(count));
+    assert(guard < 3);
+    assert(bytes_left == 0);
+    assert(pos == result.end());
+
+    return result;
+}
+
+std::vector<char> CirBuf::readAllToVector()
+{
+    return readToVector(std::numeric_limits<uint32_t>::max());
 }
 
 /**

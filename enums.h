@@ -25,4 +25,31 @@ enum class AllowListenerAnonymous
     No
 };
 
+enum class TLSVersion
+{
+    TLSv1_0,
+    TLSv1_1,
+    TLSv1_2,
+    TLSv1_3
+};
+
+enum class OverloadMode
+{
+    Log,
+    CloseNewClients
+};
+
+enum class ConnectionProtocol
+{
+    AcmeOnly,
+    Mqtt,
+    WebsocketMqtt
+};
+
+enum class Mqtt3QoSExceedAction
+{
+    Disconnect,
+    Drop
+};
+
 #endif // ENUMS_H

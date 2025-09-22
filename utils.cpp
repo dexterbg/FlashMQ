@@ -13,12 +13,19 @@ See LICENSE for license details.
 #include "utils.h"
 
 #include <sys/time.h>
+#include <sys/statvfs.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <signal.h>
 #include <iomanip>
 #include <time.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <iostream>
+#include <signal.h>
+#include <pwd.h>
+#include <grp.h>
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -29,11 +36,6 @@ See LICENSE for license details.
 #include "logger.h"
 #include "evpencodectxmanager.h"
 
-
-#ifdef __SSE4_2__
-#include "threadlocalutils.h"
-thread_local SimdUtils simdUtils;
-#endif
 
 std::list<std::string> split(const std::string &input, const char sep, size_t max, bool keep_empty_parts)
 {
@@ -52,107 +54,16 @@ std::list<std::string> split(const std::string &input, const char sep, size_t ma
     return list;
 }
 
-bool isValidUtf8Generic(const std::string &s, bool alsoCheckInvalidPublishChars)
-{
-    int multibyte_remain = 0;
-    uint32_t cur_code_point = 0;
-    int total_char_len = 0;
-    for(const uint8_t x : s)
-    {
-        if (alsoCheckInvalidPublishChars && (x == '#' || x == '+'))
-            return false;
-
-        if(!multibyte_remain)
-        {
-            cur_code_point = 0;
-
-            if ((x & 0b10000000) == 0) // when the MSB is 0, it's ASCII, most common case
-            {
-                cur_code_point += (x & 0b01111111);
-            }
-            else if((x & 0b11100000) == 0b11000000) // 2 byte char
-            {
-                multibyte_remain = 1;
-                cur_code_point += ((x & 0b00011111) << 6);
-            }
-            else if((x & 0b11110000) == 0b11100000) // 3 byte char
-            {
-                multibyte_remain = 2;
-                cur_code_point += ((x & 0b00001111) << 12);
-            }
-            else if((x & 0b11111000) == 0b11110000) // 4 byte char
-            {
-                multibyte_remain = 3;
-                cur_code_point += ((x & 0b00000111) << 18);
-            }
-            else if((x & 0b10000000) != 0)
-                return false;
-            else
-                cur_code_point += (x & 0b01111111);
-
-            total_char_len = multibyte_remain + 1;
-        }
-        else // All remainer bytes of this code point needs to start with 10
-        {
-            if((x & 0b11000000) != 0b10000000)
-                return false;
-            multibyte_remain--;
-            cur_code_point += ((x & 0b00111111) << (6*multibyte_remain));
-        }
-
-        if (multibyte_remain == 0)
-        {
-            // Check overlong values, to avoid having mulitiple representations of the same value.
-            if (total_char_len == 1)
-            {
-
-            }
-            else if (total_char_len == 2 && cur_code_point < 0x80)
-                return false;
-            else if (total_char_len == 3 && cur_code_point < 0x800)
-                return false;
-            else if (total_char_len == 4 && cur_code_point < 0x10000)
-                return false;
-
-            if (cur_code_point <= 0x001F)
-                return false;
-            if (cur_code_point >= 0x007F && cur_code_point <= 0x009F)
-                return false;
-
-            if (total_char_len > 1)
-            {
-                // Invalid range for MQTT. [MQTT-1.5.3-1]
-                if (cur_code_point >= 0xD800 && cur_code_point <= 0xDFFF) // Dec 55296-57343
-                    return false;
-
-                // Unicode spec: "Which code points are noncharacters?".
-                if (cur_code_point >= 0xFDD0 && cur_code_point <= 0xFDEF)
-                    return false;
-                // The last two code points of each of the 17 planes are the remaining 34 non-chars.
-                const uint32_t plane = (cur_code_point & 0x1F0000) >> 16;
-                const uint32_t last_16_bit = cur_code_point & 0xFFFF;
-                if (plane <= 16 && (last_16_bit == 0xFFFE || last_16_bit == 0xFFFF))
-                    return false;
-            }
-
-            cur_code_point = 0;
-        }
-    }
-    return multibyte_remain == 0;
-}
-
-bool isValidUtf8(const std::string &s, bool alsoCheckInvalidPublishChars)
-{
-#ifdef __SSE4_2__
-    return simdUtils.isValidUtf8(s, alsoCheckInvalidPublishChars);
-#else
-    return isValidUtf8Generic(s, alsoCheckInvalidPublishChars);
-#endif
-}
-
 bool strContains(const std::string &s, const std::string &needle)
 {
     return s.find(needle) != std::string::npos;
+}
+
+// Only necessary for tests at this point.
+bool isValidUtf8Generic(const char *s, bool alsoCheckInvalidPublishChars)
+{
+    const std::string s2(s);
+    return isValidUtf8Generic(s2, alsoCheckInvalidPublishChars);
 }
 
 bool isValidPublishPath(const std::string &s)
@@ -171,13 +82,13 @@ bool isValidPublishPath(const std::string &s)
 
 bool isValidSubscribePath(const std::string &s)
 {
-    bool plusAllowed = true;
+    bool wildcardAllowed = true;
     bool nextMustBeSlash = false;
     bool poundSeen = false;
 
     for (const char c : s)
     {
-        if (!plusAllowed && c == '+')
+        if (!wildcardAllowed && (c == '+' || c == '#'))
             return false;
 
         if (nextMustBeSlash && c != '/')
@@ -186,7 +97,7 @@ bool isValidSubscribePath(const std::string &s)
         if (poundSeen)
             return false;
 
-        plusAllowed = c == '/';
+        wildcardAllowed = c == '/';
         nextMustBeSlash = c == '+';
         poundSeen = c == '#';
     }
@@ -230,6 +141,7 @@ bool containsDangerousCharacters(const std::string &s)
 std::vector<std::string> splitTopic(const std::string &topic)
 {
 #ifdef __SSE4_2__
+    thread_local static SimdUtils simdUtils;
     return simdUtils.splitTopic(topic);
 #else
     std::vector<std::string> output;
@@ -279,6 +191,13 @@ void rtrim(std::string &s)
     }).base(), s.end());
 }
 
+void rtrim(std::string &s, char c)
+{
+    s.erase(std::find_if(s.rbegin(), s.rend(), [c](unsigned char ch) {
+        return c != ch;
+    }).base(), s.end());
+}
+
 void trim(std::string &s)
 {
     ltrim(s);
@@ -306,6 +225,13 @@ bool startsWith(const std::string &s, const std::string &needle)
     }
 
     return i == needle.length();
+}
+
+bool endsWith(const std::string &s, const std::string &ending)
+{
+    if (ending.size() > s.size())
+        return false;
+    return std::equal(ending.rbegin(), ending.rend(), s.rbegin());
 }
 
 std::string getSecureRandomString(const ssize_t len)
@@ -357,91 +283,6 @@ bool stringTruthiness(const std::string &val)
 bool isPowerOfTwo(int n)
 {
     return (n != 0) && (n & (n - 1)) == 0;
-}
-
-bool parseHttpHeader(CirBuf &buf, std::string &websocket_key, int &websocket_version, std::string &subprotocol, std::string &xRealIp)
-{
-    std::vector<char> buf_data(buf.usedBytes());
-    buf.read(buf_data.data(), buf.usedBytes());
-
-    const std::string s(buf_data.data(), buf_data.size());
-    std::istringstream is(s);
-    bool doubleEmptyLine = false; // meaning, the HTTP header is complete
-    bool upgradeHeaderSeen = false;
-    bool connectionHeaderSeen = false;
-    bool firstLine = true;
-    bool subprotocol_seen = false;
-
-    std::string line;
-    while (std::getline(is, line))
-    {
-        trim(line);
-        if (firstLine)
-        {
-            firstLine = false;
-            if (!startsWith(line, "GET"))
-                throw BadHttpRequest("Websocket request should start with GET.");
-            continue;
-        }
-        if (line.empty())
-        {
-            doubleEmptyLine = true;
-            break;
-        }
-
-        std::list<std::string> fields = split(line, ':', 1);
-
-        if (fields.size() != 2)
-        {
-            throw BadHttpRequest("This does not look like a HTTP request.");
-        }
-
-        const std::vector<std::string> fields2(fields.begin(), fields.end());
-        std::string name = str_tolower(fields2[0]);
-        trim(name);
-        std::string value = fields2[1];
-        trim(value);
-        std::string value_lower = str_tolower(value);
-
-        if (name == "upgrade" && value_lower == "websocket")
-            upgradeHeaderSeen = true;
-        else if (name == "connection" && strContains(value_lower, "upgrade"))
-            connectionHeaderSeen = true;
-        else if (name == "sec-websocket-key")
-            websocket_key = value;
-        else if (name == "sec-websocket-version")
-            websocket_version = stoi(value);
-        else if (name == "sec-websocket-protocol" && strContains(value_lower, "mqtt"))
-        {
-            std::vector<std::string> protocols = splitToVector(value, ',');
-
-            for(std::string &prot : protocols)
-            {
-                trim(prot);
-
-                // Return what is requested, which can be 'mqttv3.1' or 'mqtt', or whatever variant.
-                if (strContains(str_tolower(prot), "mqtt"))
-                {
-                    subprotocol = prot;
-                    subprotocol_seen = true;
-                }
-            }
-        }
-        else if (name == "x-real-ip" && value.length() < 64)
-        {
-            xRealIp = value;
-        }
-    }
-
-    if (doubleEmptyLine)
-    {
-        if (!connectionHeaderSeen || !upgradeHeaderSeen)
-            throw BadHttpRequest("HTTP request is not a websocket upgrade request.");
-        if (!subprotocol_seen)
-            throw BadHttpRequest("HTTP header Sec-WebSocket-Protocol with value 'mqtt' must be present.");
-    }
-
-    return doubleEmptyLine;
 }
 
 std::vector<char> base64Decode(const std::string &s)
@@ -505,58 +346,6 @@ std::vector<char> hexdecode(const std::string encval)
     }
   return std::vector<char>(value.begin(), value.end());
   }
-
-std::string generateWebsocketAcceptString(const std::string &websocketKey)
-{
-    unsigned char md_value[EVP_MAX_MD_SIZE];
-    unsigned int md_len;
-
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();;
-    const EVP_MD *md = EVP_sha1();
-    EVP_DigestInit_ex(mdctx, md, NULL);
-
-    const std::string keyPlusMagic = websocketKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-
-    EVP_DigestUpdate(mdctx, keyPlusMagic.c_str(), keyPlusMagic.length());
-    EVP_DigestFinal_ex(mdctx, md_value, &md_len);
-    EVP_MD_CTX_free(mdctx);
-
-    std::string base64 = base64Encode(md_value, md_len);
-    return base64;
-}
-
-std::string generateInvalidWebsocketVersionHttpHeaders(const int wantedVersion)
-{
-    std::ostringstream oss;
-    oss << "HTTP/1.1 400 Bad Request\r\n";
-    oss << "Sec-WebSocket-Version: " << wantedVersion;
-    oss << "\r\n";
-    oss.flush();
-    return oss.str();
-}
-
-std::string generateBadHttpRequestReponse(const std::string &msg)
-{
-    std::ostringstream oss;
-    oss << "HTTP/1.1 400 Bad Request\r\n";
-    oss << "\r\n";
-    oss << msg;
-    oss.flush();
-    return oss.str();
-}
-
-std::string generateWebsocketAnswer(const std::string &acceptString, const std::string &subprotocol)
-{
-    std::ostringstream oss;
-    oss << "HTTP/1.1 101 Switching Protocols\r\n";
-    oss << "Upgrade: websocket\r\n";
-    oss << "Connection: Upgrade\r\n";
-    oss << "Sec-WebSocket-Accept: " << acceptString << "\r\n";
-    oss << "Sec-WebSocket-Protocol: " << subprotocol << "\r\n";
-    oss << "\r\n";
-    oss.flush();
-    return oss.str();
-}
 
 // Using a separate ssl context to test, because it's the easiest way to load certs and key atomitcally.
 void testSsl(const std::string &fullchain, const std::string &privkey)
@@ -623,8 +412,11 @@ std::string formatString(const std::string str, ...)
 
     va_list valist;
     va_start(valist, str);
-    vsnprintf(buf, bufsize, str.c_str(), valist);
+    int rc = vsnprintf(buf, bufsize, str.c_str(), valist);
     va_end(valist);
+
+    if (rc < 0)
+        return std::string();
 
     size_t len = std::min<size_t>(strlen(buf), bufsize);
     std::string result(buf, len);
@@ -638,53 +430,46 @@ std::string_view dirnameOf(std::string_view path)
     return (std::string::npos == pos) ? "" : path.substr(0, pos);
 }
 
-
-BindAddr getBindAddr(int family, const std::string &bindAddress,  int port)
-{
-    BindAddr result;
-
-    if (family == AF_INET)
-    {
-        struct sockaddr_in *in_addr_v4 = new sockaddr_in();
-        result.len = sizeof(struct sockaddr_in);
-        memset(in_addr_v4, 0, result.len);
-
-        if (bindAddress.empty())
-            in_addr_v4->sin_addr.s_addr = INADDR_ANY;
-        else
-            inet_pton(AF_INET, bindAddress.c_str(), &in_addr_v4->sin_addr);
-
-        in_addr_v4->sin_family = AF_INET;
-        in_addr_v4->sin_port = htons(port);
-        result.p.reset(reinterpret_cast<sockaddr*>(in_addr_v4));
-    }
-    if (family == AF_INET6)
-    {
-        struct sockaddr_in6 *in_addr_v6 = new sockaddr_in6();
-        result.len = sizeof(struct sockaddr_in6);
-        memset(in_addr_v6, 0, result.len);
-
-        if (bindAddress.empty())
-            in_addr_v6->sin6_addr = IN6ADDR_ANY_INIT;
-        else
-            inet_pton(AF_INET6, bindAddress.c_str(), &in_addr_v6->sin6_addr);
-
-        in_addr_v6->sin6_family = AF_INET6;
-        in_addr_v6->sin6_port = htons(port);
-        result.p.reset(reinterpret_cast<sockaddr*>(in_addr_v6));
-    }
-
-    return result;
-}
-
-ssize_t getFileSize(const std::string &path)
+size_t getFileSize(const std::string &path)
 {
     struct stat statbuf;
     memset(&statbuf, 0, sizeof(struct stat));
     if (stat(path.c_str(), &statbuf) < 0)
-        return -1;
+        throw std::runtime_error("Can't get size of " + path);
+
+    if (statbuf.st_size < 0)
+        throw std::runtime_error("Size of " + path + " negative?");
 
     return statbuf.st_size;
+}
+
+uint64_t getFreeSpace(const std::string &path)
+{
+    struct statvfs statbuf;
+    memset(&statbuf, 0, sizeof(struct statvfs));
+
+    if (statvfs(path.c_str(), &statbuf) < 0)
+        throw std::runtime_error("Can't get free space of " + path);
+
+    const uint64_t result {statbuf.f_bsize * statbuf.f_bfree};
+    return result;
+}
+
+/**
+ * @brief Get socket family from addr that works with strict type aliasing.
+ *
+ * Disgruntled: if type aliasing rules are so strict, why is there no library
+ * function to obtain the family from a sockaddr...?
+ */
+sa_family_t getFamilyFromSockAddr(const sockaddr *addr)
+{
+    if (!addr)
+        return AF_UNSPEC;
+
+    sockaddr tmp;
+    std::memcpy(&tmp, addr, sizeof(tmp));
+
+    return tmp.sa_family;
 }
 
 std::string sockaddrToString(const sockaddr *addr)
@@ -692,43 +477,34 @@ std::string sockaddrToString(const sockaddr *addr)
     if (!addr)
         return "[unknown address]";
 
-    char buf[INET6_ADDRSTRLEN];
-    const void *addr_in = nullptr;
+    std::array<char, INET6_ADDRSTRLEN> buf;
+    std::fill(buf.begin(), buf.end(), 0);
 
-    if (addr->sa_family == AF_INET)
+    const int family = getFamilyFromSockAddr(addr);
+    const char *rc = nullptr;
+
+    if (family == AF_INET)
     {
-        const struct sockaddr_in *ipv4sockAddr = reinterpret_cast<const struct sockaddr_in*>(addr);
-        addr_in = &ipv4sockAddr->sin_addr;
+        struct sockaddr_in ipv4sockAddr;
+        std::memcpy(&ipv4sockAddr, addr, sizeof(struct sockaddr_in));
+        rc = inet_ntop(family, &ipv4sockAddr.sin_addr, buf.data(), buf.size());
     }
-    else if (addr->sa_family == AF_INET6)
+    else if (family == AF_INET6)
     {
-        const struct sockaddr_in6 *ipv6sockAddr = reinterpret_cast<const struct sockaddr_in6*>(addr);
-        addr_in = &ipv6sockAddr->sin6_addr;
+        struct sockaddr_in6 ipv6sockAddr;
+        std::memcpy(&ipv6sockAddr, addr, sizeof(struct sockaddr_in6));
+        rc = inet_ntop(family, &ipv6sockAddr.sin6_addr, buf.data(), buf.size());
     }
-
-    if (addr_in)
+    else if (family == AF_UNIX)
     {
-        const char *rc = inet_ntop(addr->sa_family, addr_in, buf, INET6_ADDRSTRLEN);
-        if (rc)
-        {
-            std::string remote_addr(rc);
-            return remote_addr;
-        }
+        return std::string("unix");
     }
 
-    return "[unknown address]";
-}
+    if (rc == nullptr)
+        return "[unknown address]";
 
-std::string websocketCloseCodeToString(uint16_t code)
-{
-    switch (code) {
-    case 1000:
-        return "Normal websocket close";
-    case 1001:
-        return "Browser navigating away from page";
-    default:
-        return formatString("Websocket status code %d", code);
-    }
+    std::string remote_addr(rc);
+    return remote_addr;
 }
 
 std::string protocolVersionString(ProtocolVersion p)
@@ -746,6 +522,90 @@ std::string protocolVersionString(ProtocolVersion p)
     default:
         return "unknown";
     }
+}
+
+/**
+ * @brief Returns the edit distance between the two given strings
+ *
+ * This function uses the Wagner–Fischer algorithm to calculate the Levenshtein
+ * distance between two strings: the total number of insertions, swaps, and
+ * deletions that are needed to transform the one into the other.
+ */
+unsigned int distanceBetweenStrings(const std::string &stringA, const std::string &stringB)
+{
+    // The matrix contains the distances between the substrings.
+    // You can find a description of the algorithm online.
+    //
+    // Roughly:
+    //
+    // line_a: "dog"
+    // line_b: "horse"
+    //
+    //   -->
+    //  |   | # | d | o | g
+    //  V --+---+---+---+---+---+---+---
+    //    # | P
+    //    h |
+    //    o |
+    //    r | Q   X       Y
+    //    s |
+    //    e |             Z
+    //
+    // P = [0, 0] = the distance from ""    to ""       (which is 0)
+    // Q = [0, 3] = the distance from ""    to "hor"    (which is 3, all inserts)
+    // X = [1, 3] = the distance from "d"   to "hor"    (which is 3, 1 swap and 2 inserts)
+    // Y = [3, 3] = the distance from "dog" to "hor"    (which is 2, both swaps)
+    // Z = [3, 5] = the distance from "dog" to "horse"  (which is 4, two swaps and 2 inserts)
+    //
+    // The matrix does not have to be square, the dimensions depends on the inputs
+    //
+    // the position within stringA should always be referred to as x
+    // the position within stringB should always be referred to as y
+
+    using mymatrix = std::vector<std::vector<int>>;
+    // +1 because we also need to store the length from the empty strings
+    int width = stringA.size() + 1;
+    int height = stringB.size() + 1;
+    mymatrix distances(width, std::vector<int>(height));
+
+    // We know that the distance from the substrings of line_a to ""
+    // is equal to the length of the substring of line_a
+    for (int x = 0; x < width; x++)
+    {
+        distances.at(x).at(0) = x;
+    }
+
+    // We know that the distance from "" to the substrings of line_b
+    // is equal to the length of the substring of line_b
+    for (int y = 0; y < height; y++)
+    {
+        distances.at(0).at(y) = y;
+    }
+
+    // Now all we do is to fill out the rest of the matrix, easy peasy
+    // note we start at 1 because the top row and left column have already been calculated
+    for (int x = 1; x < width; x++)
+    {
+        for (int y = 1; y < height; y++)
+        {
+            if (stringA.at(x - 1) == stringB.at(y - 1))
+            {
+                // the letters in both words are the same: we can travel from the top-left for free to the current state
+                distances.at(x).at(y) = distances.at(x - 1).at(y - 1);
+            }
+            else
+            {
+                // let's calculate the different costs and pick the cheapest option
+                // We use "+1" for all costs since they are all equally likely in our case
+                int dinstance_with_deletion = distances.at(x).at(y - 1) + 1;
+                int dinstance_with_insertion = distances.at(x - 1).at(y) + 1;
+                int dinstance_with_substitution = distances.at(x - 1).at(y - 1) + 1;
+                distances.at(x).at(y) = std::min({dinstance_with_deletion, dinstance_with_insertion, dinstance_with_substitution});
+            }
+        }
+    }
+
+    return distances.at(width - 1).at(height - 1); // the last cell contains our answer
 }
 
 uint32_t ageFromTimePoint(const std::chrono::time_point<std::chrono::steady_clock> &point)
@@ -773,6 +633,8 @@ ReasonCodes authResultToReasonCode(AuthResult authResult)
     case AuthResult::acl_denied:
     case AuthResult::login_denied:
         return ReasonCodes::NotAuthorized;
+    case AuthResult::server_not_available:
+        return ReasonCodes::ServerUnavailable;
     case AuthResult::error:
         return ReasonCodes::UnspecifiedError;
     case AuthResult::auth_continue:
@@ -791,10 +653,17 @@ int maskAllSignalsCurrentThread()
     return r;
 }
 
-void parseSubscriptionShare(std::vector<std::string> &subtopics, std::string &shareName)
+void parseSubscriptionShare(std::vector<std::string> &subtopics, std::string &shareName, std::string &topic)
 {
     if (subtopics.size() < 3)
+    {
+        if (subtopics.size() == 2 && subtopics[0] == "$share")
+        {
+            throw ProtocolError("Topic filter for shared subscription cannot be empty.", ReasonCodes::ProtocolError);
+        }
+
         return;
+    }
 
     const std::string &match = subtopics[0];
 
@@ -809,6 +678,18 @@ void parseSubscriptionShare(std::vector<std::string> &subtopics, std::string &sh
     for (int i = 0; i < 2; i++)
     {
         subtopics.erase(subtopics.begin());
+    }
+
+    if (!(subtopics.size() > 1 || (subtopics.size() == 1 && !subtopics[0].empty()) ))
+        throw ProtocolError("The / character after a shared subscription name MUST be followed by a topic filter.", ReasonCodes::ProtocolError);
+
+    topic.clear();
+
+    for(const std::string &s : subtopics)
+    {
+        if (!topic.empty())
+            topic.append("/");
+        topic.append(s);
     }
 
     shareName = _shareName;
@@ -1030,9 +911,160 @@ std::string packetTypeToString(PacketType ptype)
 }
 
 
+std::string propertyToString(Mqtt5Properties p)
+{
+    switch (p)
+    {
+    case (Mqtt5Properties::None):
+        return "None";
+    case (Mqtt5Properties::PayloadFormatIndicator):
+        return "PayloadFormatIndicator";
+    case (Mqtt5Properties::MessageExpiryInterval):
+        return "MessageExpiryInterval";
+    case (Mqtt5Properties::ContentType):
+        return "ContentType";
+    case (Mqtt5Properties::ResponseTopic):
+        return "ResponseTopic";
+    case (Mqtt5Properties::CorrelationData):
+        return "CorrelationData";
+    case (Mqtt5Properties::SubscriptionIdentifier):
+        return "SubscriptionIdentifier";
+    case (Mqtt5Properties::SessionExpiryInterval):
+        return "SessionExpiryInterval";
+    case (Mqtt5Properties::AssignedClientIdentifier):
+        return "AssignedClientIdentifier";
+    case (Mqtt5Properties::ServerKeepAlive):
+        return "ServerKeepAlive";
+    case (Mqtt5Properties::AuthenticationMethod):
+        return "AuthenticationMethod";
+    case (Mqtt5Properties::AuthenticationData):
+        return "AuthenticationData";
+    case (Mqtt5Properties::RequestProblemInformation):
+        return "RequestProblemInformation";
+    case (Mqtt5Properties::WillDelayInterval):
+        return "WillDelayInterval";
+    case (Mqtt5Properties::RequestResponseInformation):
+        return "RequestResponseInformation";
+    case (Mqtt5Properties::ResponseInformation):
+        return "ResponseInformation";
+    case (Mqtt5Properties::ServerReference):
+        return "ServerReference";
+    case (Mqtt5Properties::ReasonString):
+        return "ReasonString";
+    case (Mqtt5Properties::ReceiveMaximum):
+        return "ReceiveMaximum";
+    case (Mqtt5Properties::TopicAliasMaximum):
+        return "TopicAliasMaximum";
+    case (Mqtt5Properties::TopicAlias):
+        return "TopicAlias";
+    case (Mqtt5Properties::MaximumQoS):
+        return "MaximumQoS";
+    case (Mqtt5Properties::RetainAvailable):
+        return "RetainAvailable";
+    case (Mqtt5Properties::UserProperty):
+        return "UserProperty";
+    case (Mqtt5Properties::MaximumPacketSize):
+        return "MaximumPacketSize";
+    case (Mqtt5Properties::WildcardSubscriptionAvailable):
+        return "WildcardSubscriptionAvailable";
+    case (Mqtt5Properties::SubscriptionIdentifierAvailable):
+        return "SubscriptionIdentifierAvailable";
+    case (Mqtt5Properties::SharedSubscriptionAvailable):
+        return "SharedSubscriptionAvailable";
+    default:
+        break;
+    }
 
+    std::ostringstream oss;
+    oss << static_cast<int>(p);
+    return oss.str();
+}
 
+void unlink_if_sock(const std::string &path)
+{
+    if (path.empty())
+        return;
 
+    struct stat statbuf;
+    std::memset(&statbuf, 0, sizeof(statbuf));
+    if (lstat(path.c_str(), &statbuf) < 0)
+        return;
 
+    if ((statbuf.st_mode & S_IFMT) == S_IFSOCK)
+    {
+        unlink(path.c_str());
+    }
+}
 
+void fmq_ensure_fail(const char *file, int line)
+{
+    std::cerr << "Assertion failure: " << file << ", line " << line << "." << std::endl;
+    raise(SIGABRT);
+}
 
+std::optional<SysUserFields> get_pw_name(const std::string &user)
+{
+    struct passwd pwd;
+    struct passwd *result = nullptr;
+    std::memset(&pwd, 0, sizeof(pwd));
+    std::vector<char> buf(16384);
+
+    if (getpwnam_r(user.c_str(), &pwd, buf.data(), buf.size(), &result) != 0)
+    {
+        throw std::runtime_error("getpwnam_r error");
+    }
+
+    if (result == nullptr)
+    {
+        return {};
+    }
+
+    SysUserFields answer;
+    answer.name = pwd.pw_name;
+    answer.uid = pwd.pw_uid;
+    answer.gid = pwd.pw_gid;
+    return answer;
+}
+
+std::optional<SysGroupFields> get_gr_name(const std::string &group)
+{
+    struct group grp;
+    struct group *result = nullptr;
+    std::memset(&grp, 0, sizeof(grp));
+    std::vector<char> buf(16384);
+
+    if (getgrnam_r(group.c_str(), &grp, buf.data(), buf.size(), &result) != 0)
+    {
+        throw std::runtime_error("getgrnam_r error");
+    }
+
+    if (result == nullptr)
+    {
+        return {};
+    }
+
+    SysGroupFields answer;
+    answer.name = group;
+    answer.gid = grp.gr_gid;
+    return answer;
+}
+
+std::optional<unsigned long> try_stoul(const std::string &s) noexcept
+{
+    try
+    {
+        size_t len = 0;
+        unsigned long answer = std::stoul(s, &len);
+
+        if (len != s.length())
+            return {};
+
+        return answer;
+    }
+    catch (std::exception &ex)
+    {
+        return {};
+    }
+
+    return {};
+}

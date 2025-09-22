@@ -1,7 +1,12 @@
+#include <stdlib.h>
+
 #include "maintests.h"
 #include "testhelpers.h"
 #include "flashmqtestclient.h"
 #include "conffiletemp.h"
+#include "mainappasfork.h"
+#include "flashmqtempdir.h"
+
 
 void MainTests::testMqtt3will()
 {
@@ -10,24 +15,50 @@ void MainTests::testMqtt3will()
     std::shared_ptr<WillPublish> will = std::make_shared<WillPublish>();
     will->topic = "my/will";
     will->payload = "mypayload";
+    will->qos = 1;
     sender->setWill(will);
     sender->connectClient(ProtocolVersion::Mqtt311);
 
     FlashMQTestClient receiver;
     receiver.start();
-    receiver.connectClient(ProtocolVersion::Mqtt311);
+    receiver.connectClient(ProtocolVersion::Mqtt311, false, 300);
     receiver.subscribe("my/will", 0);
+
+    FlashMQTestClient receiver2;
+    receiver2.start();
+    receiver2.connectClient(ProtocolVersion::Mqtt311, false, 300);
+    receiver2.subscribe("my/will", 1);
 
     sender.reset();
 
     receiver.waitForMessageCount(1);
+    receiver2.waitForMessageCount(1);
 
-    MqttPacket pubPack = receiver.receivedPublishes.front();
-    pubPack.parsePublishData();
+    {
+        auto ro = receiver.receivedObjects.lock();
 
-    QCOMPARE(pubPack.getPublishData().topic, "my/will");
-    QCOMPARE(pubPack.getPublishData().payload, "mypayload");
-    QCOMPARE(pubPack.getPublishData().qos, 0);
+        MqttPacket pubPack = ro->receivedPublishes.front();
+        std::shared_ptr<Client> client = receiver.getClient();
+        pubPack.parsePublishData(client);
+
+        QCOMPARE(pubPack.getPublishData().topic, "my/will");
+        QCOMPARE(pubPack.getPublishData().payload, "mypayload");
+        QCOMPARE(pubPack.getPublishData().qos, 0);
+    }
+
+    // The second receiver subscribed at a QoS non-0, and we want to see if we actually get it, and that it wasn't demoted by the other subscriber.
+
+    {
+        auto ro2 = receiver2.receivedObjects.lock();
+
+        MqttPacket pubPack2 = ro2->receivedPublishes.front();
+        std::shared_ptr<Client> client = receiver2.getClient();
+        pubPack2.parsePublishData(client);
+
+        QCOMPARE(pubPack2.getPublishData().topic, "my/will");
+        QCOMPARE(pubPack2.getPublishData().payload, "mypayload");
+        QCOMPARE(pubPack2.getPublishData().qos, 1);
+    }
 }
 
 void MainTests::testMqtt3NoWillOnDisconnect()
@@ -52,7 +83,8 @@ void MainTests::testMqtt3NoWillOnDisconnect()
 
     usleep(250000);
 
-    QVERIFY(receiver.receivedPackets.empty());
+    auto ro = receiver.receivedObjects.lock();
+    QVERIFY(ro->receivedPackets.empty());
 }
 
 void MainTests::testMqtt5NoWillOnDisconnect()
@@ -77,7 +109,8 @@ void MainTests::testMqtt5NoWillOnDisconnect()
 
     usleep(250000);
 
-    QVERIFY(receiver.receivedPackets.empty());
+    auto ro = receiver.receivedObjects.lock();
+    QVERIFY(ro->receivedPackets.empty());
 }
 
 void MainTests::testMqtt5DelayedWill()
@@ -87,8 +120,7 @@ void MainTests::testMqtt5DelayedWill()
     std::shared_ptr<WillPublish> will = std::make_shared<WillPublish>();
     will->topic = "my/will/testMqtt5DelayedWill";
     will->payload = "mypayload";
-    will->constructPropertyBuilder();
-    will->propertyBuilder->writeWillDelay(2);
+    will->will_delay = 2;
     sender->setWill(will);
     sender->connectClient(ProtocolVersion::Mqtt5, true, 60);
 
@@ -102,16 +134,25 @@ void MainTests::testMqtt5DelayedWill()
     sender.reset();
 
     usleep(250000);
-    QVERIFY(receiver.receivedPackets.empty());
+
+    {
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPackets.empty());
+    }
 
     receiver.waitForMessageCount(1, 5);
 
-    MqttPacket pubPack = receiver.receivedPublishes.front();
-    pubPack.parsePublishData();
+    {
+        auto ro = receiver.receivedObjects.lock();
 
-    QCOMPARE(pubPack.getPublishData().topic, "my/will/testMqtt5DelayedWill");
-    QCOMPARE(pubPack.getPublishData().payload, "mypayload");
-    QCOMPARE(pubPack.getPublishData().qos, 0);
+        MqttPacket pubPack = ro->receivedPublishes.front();
+        std::shared_ptr<Client> client = receiver.getClient();
+        pubPack.parsePublishData(client);
+
+        QCOMPARE(pubPack.getPublishData().topic, "my/will/testMqtt5DelayedWill");
+        QCOMPARE(pubPack.getPublishData().payload, "mypayload");
+        QCOMPARE(pubPack.getPublishData().qos, 0);
+    }
 }
 
 void MainTests::testMqtt5DelayedWillAlwaysOnSessionEnd()
@@ -121,8 +162,7 @@ void MainTests::testMqtt5DelayedWillAlwaysOnSessionEnd()
     std::shared_ptr<WillPublish> will = std::make_shared<WillPublish>();
     will->topic = "my/will/testMqtt5DelayedWillAlwaysOnSessionEnd";
     will->payload = "mypayload";
-    will->constructPropertyBuilder();
-    will->propertyBuilder->writeWillDelay(120); // This long delay should not matter, because the session expires after 2s.
+    will->will_delay = 120; // This long delay should not matter, because the session expires after 2s.
     sender->setWill(will);
     sender->connectClient(ProtocolVersion::Mqtt5, true, 2);
 
@@ -136,16 +176,25 @@ void MainTests::testMqtt5DelayedWillAlwaysOnSessionEnd()
     sender.reset();
 
     usleep(1000000);
-    QVERIFY(receiver.receivedPackets.empty());
+
+    {
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPackets.empty());
+    }
 
     receiver.waitForMessageCount(1, 2);
 
-    MqttPacket pubPack = receiver.receivedPublishes.front();
-    pubPack.parsePublishData();
+    {
+        auto ro = receiver.receivedObjects.lock();
 
-    QCOMPARE(pubPack.getPublishData().topic, "my/will/testMqtt5DelayedWillAlwaysOnSessionEnd");
-    QCOMPARE(pubPack.getPublishData().payload, "mypayload");
-    QCOMPARE(pubPack.getPublishData().qos, 0);
+        MqttPacket pubPack = ro->receivedPublishes.front();
+        std::shared_ptr<Client> client = receiver.getClient();
+        pubPack.parsePublishData(client);
+
+        QCOMPARE(pubPack.getPublishData().topic, "my/will/testMqtt5DelayedWillAlwaysOnSessionEnd");
+        QCOMPARE(pubPack.getPublishData().payload, "mypayload");
+        QCOMPARE(pubPack.getPublishData().qos, 0);
+    }
 }
 
 /**
@@ -191,8 +240,11 @@ void MainTests::testWillOnSessionTakeOvers()
 
         receiver.waitForMessageCount(1);
 
-        MqttPacket pubPack = receiver.receivedPublishes.front();
-        pubPack.parsePublishData();
+        auto ro = receiver.receivedObjects.lock();
+
+        MqttPacket pubPack = ro->receivedPublishes.front();
+        std::shared_ptr<Client> client = receiver.getClient();
+        pubPack.parsePublishData(client);
 
         QCOMPARE(pubPack.getPublishData().topic, "my/will");
         QCOMPARE(pubPack.getPublishData().payload, "mypayload");
@@ -236,8 +288,11 @@ void MainTests::testOverrideWillDelayOnSessionDestructionByTakeOver()
 
     receiver.waitForMessageCount(1);
 
-    MqttPacket pubPack = receiver.receivedPublishes.front();
-    pubPack.parsePublishData();
+    auto ro = receiver.receivedObjects.lock();
+
+    MqttPacket pubPack = ro->receivedPublishes.front();
+    std::shared_ptr<Client> client = receiver.getClient();
+    pubPack.parsePublishData(client);
 
     QCOMPARE(pubPack.getPublishData().topic, "my/will");
     QCOMPARE(pubPack.getPublishData().payload, "mypayload");
@@ -278,7 +333,8 @@ void MainTests::testDisabledWills()
 
     receiver.waitForMessageCount(0);
 
-    QVERIFY(receiver.receivedPublishes.empty());
+    auto ro = receiver.receivedObjects.lock();
+    QVERIFY(ro->receivedPublishes.empty());
 }
 
 /**
@@ -301,8 +357,7 @@ void MainTests::testMqtt5DelayedWillsDisabled()
     std::shared_ptr<WillPublish> will = std::make_shared<WillPublish>();
     will->topic = "my/will/testMqtt5DelayedWill";
     will->payload = "mypayload";
-    will->constructPropertyBuilder();
-    will->propertyBuilder->writeWillDelay(1);
+    will->will_delay = 1;
     sender->setWill(will);
     sender->connectClient(ProtocolVersion::Mqtt5, true, 60);
 
@@ -316,10 +371,96 @@ void MainTests::testMqtt5DelayedWillsDisabled()
     sender.reset();
 
     usleep(4000000);
-    QVERIFY(receiver.receivedPackets.empty());
+
+    {
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPackets.empty());
+    }
 
     receiver.waitForMessageCount(0);
 
     usleep(250000);
-    QVERIFY(receiver.receivedPackets.empty());
+
+    {
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPackets.empty());
+    }
+}
+
+/**
+ * @brief Test saving sessions and reloading delays wills, that have reached a delay time of zero. These are loaded in the main thread
+ * on start-up, so don't have normal thread data / event loops available to them.
+ *
+ * It tests the bug that FlashMQ crashes on sending wills immediately on loading them from disk on start-up.
+ */
+void MainTests::forkingTestSaveAndLoadDelayedWill()
+{
+    FlashMQTempDir tmpdir;
+
+    cleanup();
+
+    ConfFileTemp confFile;
+    confFile.writeLine(R"(
+allow_anonymous true
+log_level debug
+)");
+    confFile.writeLine("storage_dir " + tmpdir.getPath().string());
+    confFile.closeFile();
+
+    const std::vector<std::string> args {"--config-file", confFile.getFilePath()};
+
+    MainAppAsFork app(args);
+    app.start();
+    app.waitForStarted();
+
+    FlashMQTestClient sender;
+    sender.start();
+
+    sender.connectClient(ProtocolVersion::Mqtt5, false, 120, [](Connect &c) {
+        Publish pub("my/delayed/will/topic", "my delayed will payload", 0);
+
+        c.will = std::make_shared<WillPublish>(pub);
+        c.will->will_delay = 1;
+    });
+
+    sender.disconnect(ReasonCodes::DisconnectWithWill);
+    sender.waitForQuit(); // We have to quit now to not have threads when we fork again later.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    app.stop();
+
+    std::cerr << "Waiting with starting a new server to allow will delay to expire..." << std::endl;
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    std::cerr << "Starting new server..." << std::endl;
+
+    MainAppAsFork app2(args);
+    app2.start();
+    app2.waitForStarted();
+
+    // Is the new server really running? See header doc.
+    try
+    {
+
+        FlashMQTestClient receiver;
+        receiver.start();
+        receiver.connectClient(ProtocolVersion::Mqtt5, false, 0);
+
+        FlashMQTestClient sender;
+        sender.start();
+        sender.connectClient(ProtocolVersion::Mqtt5, false, 0);
+
+        receiver.subscribe("pukapuka/boo", 0);
+        sender.publish("pukapuka/boo", "haha", 0);
+        receiver.waitForMessageCount(1);
+        auto ro = receiver.receivedObjects.lock();
+        FMQ_COMPARE(ro->receivedPublishes.front().getTopic(), "pukapuka/boo");
+    }
+    catch (std::exception &ex)
+    {
+        std::string msg = "We did not get a response. The server did not start perhaps? Check dmesg. Exception msg: ";
+        msg += ex.what();
+        FMQ_VERIFY2(false, msg.c_str());
+    }
+
+    app2.stop();
 }

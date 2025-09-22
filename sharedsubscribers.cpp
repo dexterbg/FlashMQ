@@ -11,17 +11,11 @@ See LICENSE for license details.
 #include "sharedsubscribers.h"
 #include <cassert>
 
-SharedSubscribers::SharedSubscribers() noexcept
+SharedSubscribers::SharedSubscribers(const std::string &shareName, const std::optional<std::string> &fmq_group_id) noexcept :
+    shareName(shareName),
+    overrideSharedSubscriptionTarget(fmq_group_id ? SharedSubscriptionTargeting::SenderHash : std::optional<SharedSubscriptionTargeting>())
 {
 
-}
-
-void SharedSubscribers::setName(const std::string &name)
-{
-    if (!shareName.empty() || name.empty())
-        return;
-
-    this->shareName = name;
 }
 
 /**
@@ -46,6 +40,22 @@ Subscription &SharedSubscribers::operator[](const std::string &clientid)
     members.emplace_back();
     Subscription &r = members.back();
     return r;
+}
+
+const Subscription *SharedSubscribers::getFirst() const
+{
+    const Subscription *result = nullptr;
+
+    for (const Subscription &s : members)
+    {
+        if (!s.session.expired())
+        {
+            result = &s;
+            break;
+        }
+    }
+
+    return result;
 }
 
 const Subscription *SharedSubscribers::getNext()
@@ -133,7 +143,7 @@ void SharedSubscribers::getForSerializing(const std::string &topic, std::unorder
         std::shared_ptr<Session> ses = member.session.lock();
         if (ses)
         {
-            SubscriptionForSerializing sub(ses->getClientId(), member.qos, member.noLocal, member.retainAsPublished, this->shareName);
+            SubscriptionForSerializing sub(ses->getClientId(), member.qos, member.noLocal, member.retainAsPublished, member.subscriptionIdentifier, this->shareName);
             outputList[topic].push_back(sub);
         }
     }

@@ -26,12 +26,16 @@ See LICENSE for license details.
 #include "mqtt5properties.h"
 #include "packetdatatypes.h"
 
+enum class HandleResult
+{
+    Done,
+    Defer
+};
+
 /**
  * @brief The MqttPacket class represents incoming and outgoing packets.
  *
  * Be sure to understand the 'externallyReceived' member. See in-code documentation.
- *
- * TODO: I could perhaps make a subclass for the externally received one.
  */
 class MqttPacket
 {
@@ -43,7 +47,6 @@ class MqttPacket
     Publish publishData;
     size_t fixed_header_length = 0; // if 0, this packet does not contain the bytes of the fixed header.
     VariableByteInt remainingLength;
-    std::shared_ptr<Client> sender;
     char first_byte = 0;
     size_t pos = 0;
     size_t packet_id_pos = 0;
@@ -51,8 +54,7 @@ class MqttPacket
     ProtocolVersion protocolVersion = ProtocolVersion::None;
     size_t payloadStart = 0;
     size_t payloadLen = 0;
-    bool hasTopicAlias = false;
-    bool alteredByPlugin = false;
+    bool dontReuseBites = false;
 
     // It's important to understand that this class is used for incoming packets as well as new outgoing packets. When we create
     // new outgoing packets, we generally know exactly who it's for and the information is only stored in this->bites. So, the
@@ -61,14 +63,26 @@ class MqttPacket
 
     Logger *logger = Logger::getInstance();
 
-    void advancePos(size_t len);
     char *readBytes(size_t length);
     char readByte();
     uint8_t readUint8();
     void writeByte(char b);
     void writeUint16(uint16_t x);
     void writeBytes(const char *b, size_t len);
-    void writeProperties(const std::shared_ptr<Mqtt5PropertyBuilder> &properties);
+
+    template<typename T>
+    void writeProperties(T properties)
+    {
+        if (!properties)
+        {
+            writeByte(0);
+            return;
+        }
+
+        writeProperties(*properties);
+    }
+
+    void writeProperties(Mqtt5PropertyBuilder &properties);
     void writeVariableByteInt(const VariableByteInt &v);
     void writeString(const std::string &s);
     void writeString(std::string_view s);
@@ -76,7 +90,6 @@ class MqttPacket
     uint32_t readFourBytesToUint32();
     size_t remainingAfterPos();
     size_t decodeVariableByteIntAtPos();
-    void readUserProperty();
     std::string readBytesToString(bool validateUtf8 = true, bool alsoCheckInvalidPublishChars = false);
 
     void calculateRemainingLength();
@@ -94,16 +107,16 @@ public:
 #endif
     PacketType packetType = PacketType::Reserved;
 
-    MqttPacket(CirBuf &buf, size_t packet_len, size_t fixed_header_length, std::shared_ptr<Client> &sender); // Constructor for parsing incoming packets.
+    MqttPacket(std::vector<char> &&packet_bytes, size_t fixed_header_length, std::shared_ptr<Client> &sender); // Constructor for parsing incoming packets.
     MqttPacket(MqttPacket &&other) = default;
-
-    size_t setClientSpecificPropertiesAndGetRequiredSizeForPublish(const ProtocolVersion protocolVersion, Publish &publishData) const;
 
     // Constructor for outgoing packets. These may not allocate room for the fixed header, because we don't (always) know the length in advance.
     MqttPacket(const ConnAck &connAck);
     MqttPacket(const SubAck &subAck);
     MqttPacket(const UnsubAck &unsubAck);
-    MqttPacket(const ProtocolVersion protocolVersion, Publish &_publish);
+    MqttPacket(const ProtocolVersion protocolVersion, const Publish &_publish);
+    MqttPacket(const ProtocolVersion protocolVersion, const Publish &_publish, const uint8_t _qos, const uint16_t _topic_alias,
+               const bool _skip_topic, const uint32_t subscriptionIdentifier, const std::optional<std::string> &topic_override);
     MqttPacket(const PubResponse &pubAck);
     MqttPacket(const Disconnect &disconnect);
     MqttPacket(const Auth &auth);
@@ -113,41 +126,38 @@ public:
 
     static void bufferToMqttPackets(CirBuf &buf, std::vector<MqttPacket> &packetQueueIn, std::shared_ptr<Client> &sender);
 
-    void handle();
+    HandleResult handle(std::shared_ptr<Client> &sender);
     AuthPacketData parseAuthData();
-    ConnectData parseConnectData();
+    ConnectData parseConnectData(std::shared_ptr<Client> &sender);
     ConnAckData parseConnAckData();
-    void handleConnect();
-    void handleConnAck();
-    void handleExtendedAuth();
+    void handleConnect(std::shared_ptr<Client> &sender);
+    void handleConnAck(std::shared_ptr<Client> &sender);
+    void handleExtendedAuth(std::shared_ptr<Client> &sender);
     DisconnectData parseDisconnectData();
-    void handleDisconnect();
-    void handleSubscribe();
-    void handleSubAck();
-    void handleUnsubscribe();
-    void handlePing();
-    void parsePublishData();
-    void handlePublish();
+    void handleDisconnect(std::shared_ptr<Client> &sender);
+    void handleSubscribe(std::shared_ptr<Client> &sender);
+    void handleSubAck(std::shared_ptr<Client> &sender);
+    void handleUnsubscribe(std::shared_ptr<Client> &sender);
+    void handlePing(std::shared_ptr<Client> &sender);
+    void parsePublishData(std::shared_ptr<Client> &sender);
+    void handlePublish(std::shared_ptr<Client> &sender);
     void parsePubAckData();
-    void handlePubAck();
+    void handlePubAck(std::shared_ptr<Client> &sender);
     PubRecData parsePubRecData();
-    void handlePubRec();
+    void handlePubRec(std::shared_ptr<Client> &sender);
     void parsePubRelData();
-    void handlePubRel();
+    void handlePubRel(std::shared_ptr<Client> &sender);
     void parsePubComp();
-    void handlePubComp();
+    void handlePubComp(std::shared_ptr<Client> &sender);
     SubAckData parseSubAckData();
 
     uint8_t getFixedHeaderLength() const;
     size_t getSizeIncludingNonPresentHeader() const;
-    const std::vector<char> &getBites() const { return bites; }
     uint8_t getQos() const { return publishData.qos; }
     void setQos(const uint8_t new_qos);
     ProtocolVersion getProtocolVersion() const { return protocolVersion;}
     const std::string &getTopic() const;
     const std::vector<std::string> &getSubtopics();
-    std::shared_ptr<Client> getSender() const;
-    void setSender(const std::shared_ptr<Client> &value);
     bool containsFixedHeader() const;
     void setPacketId(uint16_t packet_id);
     uint16_t getPacketId() const;
@@ -158,9 +168,10 @@ public:
     bool getRetain() const;
     void setRetain(bool val);
     const Publish &getPublishData();
-    bool containsClientSpecificProperties() const;
-    bool isAlteredByPlugin() const;
-    std::vector<std::pair<std::string, std::string>> *getUserProperties();
+    bool biteArrayCannotBeReused() const;
+    std::vector<std::pair<std::string, std::string>> *getUserProperties() const;
+    const std::optional<std::string> &getCorrelationData() const;
+    const std::optional<std::string> &getResponseTopic() const;
 };
 
 struct SubscriptionTuple
@@ -172,9 +183,12 @@ struct SubscriptionTuple
     const bool retainAsPublished;
     const std::string shareName;
     const AuthResult authResult;
+    const uint32_t subscriptionIdentifier = 0;
+    const RetainHandling retainHandling = RetainHandling::SendRetainedMessagesAtSubscribe;
 
     SubscriptionTuple(const std::string &topic, const std::vector<std::string> &subtopics, uint8_t qos, bool noLocal, bool retainAsPublished,
-                      const std::string &shareName, const AuthResult authResult);
+                      const std::string &shareName, const AuthResult authResult, const uint32_t subscriptionIdentifier,
+                      const RetainHandling retainHandling);
 };
 
 #endif // MQTTPACKET_H

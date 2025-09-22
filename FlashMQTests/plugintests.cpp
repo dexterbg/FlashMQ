@@ -35,12 +35,17 @@ void MainTests::testWillDenialByPlugin()
 
     receiver.waitForMessageCount(1);
 
-    MqttPacket pubPack = receiver.receivedPublishes.front();
-    pubPack.parsePublishData();
+    {
+        auto ro = receiver.receivedObjects.lock();
 
-    QCOMPARE(pubPack.getPublishData().topic, "will/allowed");
-    QCOMPARE(pubPack.getPublishData().payload, "mypayload");
-    QCOMPARE(pubPack.getPublishData().qos, 0);
+        MqttPacket pubPack = ro->receivedPublishes.front();
+        std::shared_ptr<Client> client = receiver.getClient();
+        pubPack.parsePublishData(client);
+
+        QCOMPARE(pubPack.getPublishData().topic, "will/allowed");
+        QCOMPARE(pubPack.getPublishData().payload, "mypayload");
+        QCOMPARE(pubPack.getPublishData().qos, 0);
+    }
 
     receiver.clearReceivedLists();
 
@@ -59,7 +64,8 @@ void MainTests::testWillDenialByPlugin()
         usleep(500000);
         receiver.waitForMessageCount(0);
 
-        QVERIFY(receiver.receivedPublishes.empty());
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPublishes.empty());
     }
 }
 
@@ -86,9 +92,11 @@ void MainTests::testPluginAuthFail()
             connect.password = "boo";
         });
 
-        QVERIFY(client.receivedPackets.size() == 1);
+        auto ro = client.receivedObjects.lock();
 
-        ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
+        QVERIFY(ro->receivedPackets.size() == 1);
+
+        ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
 
         if (version >= ProtocolVersion::Mqtt5)
             QVERIFY(connAckData.reasonCode == ReasonCodes::NotAuthorized);
@@ -120,9 +128,11 @@ void MainTests::testPluginAuthSucceed()
             connect.password = "boo";
         });
 
-        QVERIFY(client.receivedPackets.size() == 1);
+        auto ro = client.receivedObjects.lock();
 
-        ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
+        QVERIFY(ro->receivedPackets.size() == 1);
+
+        ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
 
         QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
     }
@@ -145,15 +155,15 @@ void MainTests::testExtendedAuthOneStepSucceed()
         connect.username = "me";
         connect.password = "me me";
 
-        connect.constructPropertyBuilder();
-
-        connect.propertyBuilder->writeAuthenticationMethod("always_good_passing_back_the_auth_data");
-        connect.propertyBuilder->writeAuthenticationData("I have a proposal to put to ye.");
+        connect.authenticationMethod = "always_good_passing_back_the_auth_data";
+        connect.authenticationData = "I have a proposal to put to ye.";
     });
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    auto ro = client.receivedObjects.lock();
 
-    ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
+    QVERIFY(ro->receivedPackets.size() == 1);
+
+    ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
 
     QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
     QVERIFY(connAckData.authData == "I have a proposal to put to ye.");
@@ -176,14 +186,14 @@ void MainTests::testExtendedAuthOneStepDeny()
         connect.username = "me";
         connect.password = "me me";
 
-        connect.constructPropertyBuilder();
-
-        connect.propertyBuilder->writeAuthenticationMethod("always_fail");
+        connect.authenticationMethod = "always_fail";
     });
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    auto ro = client.receivedObjects.lock();
 
-    ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
+    QVERIFY(ro->receivedPackets.size() == 1);
+
+    ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
 
     QVERIFY(connAckData.reasonCode == ReasonCodes::NotAuthorized);
 }
@@ -205,14 +215,14 @@ void MainTests::testExtendedAuthOneStepBadAuthMethod()
         connect.username = "me";
         connect.password = "me me";
 
-        connect.constructPropertyBuilder();
-
-        connect.propertyBuilder->writeAuthenticationMethod("doesnt_exist");
+        connect.authenticationMethod = "doesnt_exist";
     });
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    auto ro = client.receivedObjects.lock();
 
-    ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
+    QVERIFY(ro->receivedPackets.size() == 1);
+
+    ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
 
     QVERIFY(connAckData.reasonCode == ReasonCodes::BadAuthenticationMethod);
 }
@@ -234,18 +244,20 @@ void MainTests::testExtendedAuthTwoStep()
         connect.username = "me";
         connect.password = "me me";
 
-        connect.constructPropertyBuilder();
-
-        connect.propertyBuilder->writeAuthenticationMethod("two_step");
-        connect.propertyBuilder->writeAuthenticationData("Hello");
+        connect.authenticationMethod = "two_step";
+        connect.authenticationData = "Hello";
     });
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    {
+        auto ro = client.receivedObjects.lock();
 
-    AuthPacketData authData = client.receivedPackets.front().parseAuthData();
+        QVERIFY(ro->receivedPackets.size() == 1);
 
-    QVERIFY(authData.reasonCode == ReasonCodes::ContinueAuthentication);
-    QVERIFY(authData.data == "Hello back");
+        AuthPacketData authData = ro->receivedPackets.front().parseAuthData();
+
+        QVERIFY(authData.reasonCode == ReasonCodes::ContinueAuthentication);
+        QVERIFY(authData.data == "Hello back");
+    }
 
     client.clearReceivedLists();
 
@@ -254,9 +266,11 @@ void MainTests::testExtendedAuthTwoStep()
 
     client.waitForConnack();
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    auto ro = client.receivedObjects.lock();
 
-    ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
+    QVERIFY(ro->receivedPackets.size() == 1);
+
+    ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
 
     QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
     QVERIFY(connAckData.authData == "OK, if you insist.");
@@ -279,18 +293,20 @@ void MainTests::testExtendedAuthTwoStepSecondStepFail()
         connect.username = "me";
         connect.password = "me me";
 
-        connect.constructPropertyBuilder();
-
-        connect.propertyBuilder->writeAuthenticationMethod("two_step");
-        connect.propertyBuilder->writeAuthenticationData("Hello");
+        connect.authenticationMethod = "two_step";
+        connect.authenticationData = "Hello";
     });
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    {
+        auto ro = client.receivedObjects.lock();
 
-    AuthPacketData authData = client.receivedPackets.front().parseAuthData();
+        QVERIFY(ro->receivedPackets.size() == 1);
 
-    QVERIFY(authData.reasonCode == ReasonCodes::ContinueAuthentication);
-    QVERIFY(authData.data == "Hello back");
+        AuthPacketData authData = ro->receivedPackets.front().parseAuthData();
+
+        QVERIFY(authData.reasonCode == ReasonCodes::ContinueAuthentication);
+        QVERIFY(authData.data == "Hello back");
+    }
 
     client.clearReceivedLists();
 
@@ -299,9 +315,11 @@ void MainTests::testExtendedAuthTwoStepSecondStepFail()
 
     client.waitForConnack();
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    auto ro = client.receivedObjects.lock();
 
-    ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
+    QVERIFY(ro->receivedPackets.size() == 1);
+
+    ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
 
     QVERIFY(connAckData.reasonCode == ReasonCodes::NotAuthorized);
 }
@@ -323,16 +341,19 @@ void MainTests::testExtendedReAuth()
         connect.username = "me";
         connect.password = "me me";
 
-        connect.constructPropertyBuilder();
-        connect.propertyBuilder->writeAuthenticationMethod("always_good_passing_back_the_auth_data");
-        connect.propertyBuilder->writeAuthenticationData("Santa Claus");
+        connect.authenticationMethod = "always_good_passing_back_the_auth_data";
+        connect.authenticationData = "Santa Claus";
     });
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    {
+        auto ro = client.receivedObjects.lock();
 
-    ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
+        QVERIFY(ro->receivedPackets.size() == 1);
 
-    QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
+        ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
+
+        QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
+    }
 
     client.clearReceivedLists();
 
@@ -343,9 +364,11 @@ void MainTests::testExtendedReAuth()
 
     client.waitForConnack();
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    auto ro = client.receivedObjects.lock();
 
-    AuthPacketData authData = client.receivedPackets.front().parseAuthData();
+    QVERIFY(ro->receivedPackets.size() == 1);
+
+    AuthPacketData authData = ro->receivedPackets.front().parseAuthData();
 
     QVERIFY(authData.reasonCode == ReasonCodes::Success);
     QVERIFY(authData.data == "Again Santa Claus");
@@ -368,18 +391,20 @@ void MainTests::testExtendedReAuthTwoStep()
         connect.username = "me";
         connect.password = "me me";
 
-        connect.constructPropertyBuilder();
-
-        connect.propertyBuilder->writeAuthenticationMethod("two_step");
-        connect.propertyBuilder->writeAuthenticationData("Hello");
+        connect.authenticationMethod = "two_step";
+        connect.authenticationData = "Hello";
     });
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    {
+        auto ro = client.receivedObjects.lock();
 
-    AuthPacketData authData = client.receivedPackets.front().parseAuthData();
+        QVERIFY(ro->receivedPackets.size() == 1);
 
-    QVERIFY(authData.reasonCode == ReasonCodes::ContinueAuthentication);
-    QVERIFY(authData.data == "Hello back");
+        AuthPacketData authData = ro->receivedPackets.front().parseAuthData();
+
+        QVERIFY(authData.reasonCode == ReasonCodes::ContinueAuthentication);
+        QVERIFY(authData.data == "Hello back");
+    }
 
     client.clearReceivedLists();
 
@@ -388,12 +413,16 @@ void MainTests::testExtendedReAuthTwoStep()
 
     client.waitForConnack();
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    {
+        auto ro = client.receivedObjects.lock();
 
-    ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
+        QVERIFY(ro->receivedPackets.size() == 1);
 
-    QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
-    QVERIFY(connAckData.authData == "OK, if you insist.");
+        ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
+
+        QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
+        QVERIFY(connAckData.authData == "OK, if you insist.");
+    }
 
     client.clearReceivedLists();
 
@@ -403,12 +432,16 @@ void MainTests::testExtendedReAuthTwoStep()
     client.writeAuth(reauth);
     client.waitForConnack();
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    {
+        auto ro = client.receivedObjects.lock();
 
-    AuthPacketData reauthData = client.receivedPackets.front().parseAuthData();
+        QVERIFY(ro->receivedPackets.size() == 1);
 
-    QVERIFY(reauthData.reasonCode == ReasonCodes::ContinueAuthentication);
-    QVERIFY(reauthData.data == "Hello back");
+        AuthPacketData reauthData = ro->receivedPackets.front().parseAuthData();
+
+        QVERIFY(reauthData.reasonCode == ReasonCodes::ContinueAuthentication);
+        QVERIFY(reauthData.data == "Hello back");
+    }
 
     client.clearReceivedLists();
 
@@ -417,12 +450,16 @@ void MainTests::testExtendedReAuthTwoStep()
 
     client.waitForConnack();
 
-    QVERIFY(client.receivedPackets.size() == 1);
+    {
+        auto ro = client.receivedObjects.lock();
 
-    AuthPacketData reauthFinishData = client.receivedPackets.front().parseAuthData();
+        QVERIFY(ro->receivedPackets.size() == 1);
 
-    QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
-    QVERIFY(connAckData.authData == "OK, if you insist.");
+        AuthPacketData reauthFinishData = ro->receivedPackets.front().parseAuthData();
+
+        QVERIFY(reauthFinishData.reasonCode == ReasonCodes::Success);
+        QVERIFY(reauthFinishData.data == "OK, if you insist.");
+    }
 }
 
 void MainTests::testExtendedReAuthFail()
@@ -442,33 +479,35 @@ void MainTests::testExtendedReAuthFail()
         connect.username = "me";
         connect.password = "me me";
 
-        connect.constructPropertyBuilder();
-
-        connect.propertyBuilder->writeAuthenticationMethod("always_good_passing_back_the_auth_data");
-        connect.propertyBuilder->writeAuthenticationData("I have a proposal to put to ye.");
+        connect.authenticationMethod = "always_good_passing_back_the_auth_data";
+        connect.authenticationData = "I have a proposal to put to ye.";
     });
 
-    QVERIFY(client.receivedPackets.size() == 1);
-
-    ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
-
-    QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
-    QVERIFY(connAckData.authData == "I have a proposal to put to ye.");
+    {
+        auto ro = client.receivedObjects.lock();
+        QVERIFY(ro->receivedPackets.size() == 1);
+        ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
+        QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
+        QVERIFY(connAckData.authData == "I have a proposal to put to ye.");
+    }
 
     client.clearReceivedLists();
 
     // Then reauth.
+    {
+        const Auth reauth(ReasonCodes::ReAuthenticate, "always_good_passing_back_the_auth_data", "actually not good.");
+        client.writeAuth(reauth);
+        client.waitForPacketCount(1);
 
-    const Auth reauth(ReasonCodes::ReAuthenticate, "always_good_passing_back_the_auth_data", "actually not good.");
-    client.writeAuth(reauth);
-    client.waitForPacketCount(1);
+        auto ro = client.receivedObjects.lock();
 
-    QVERIFY(client.receivedPackets.size() == 1);
-    QVERIFY(client.receivedPackets.front().packetType == PacketType::DISCONNECT);
+        QVERIFY(ro->receivedPackets.size() == 1);
+        QVERIFY(ro->receivedPackets.front().packetType == PacketType::DISCONNECT);
 
-    DisconnectData data = client.receivedPackets.front().parseDisconnectData();
+        DisconnectData data = ro->receivedPackets.front().parseDisconnectData();
 
-    QVERIFY(data.reasonCode == ReasonCodes::NotAuthorized);
+        QVERIFY(data.reasonCode == ReasonCodes::NotAuthorized);
+    }
 }
 
 void MainTests::testSimpleAuthAsync()
@@ -493,14 +532,189 @@ void MainTests::testSimpleAuthAsync()
             connect.password = result;
         });
 
-        QVERIFY(client.receivedPackets.size() == 1);
+        auto ro = client.receivedObjects.lock();
 
-        ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
+        QVERIFY(ro->receivedPackets.size() == 1);
+
+        ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
 
         if (result == "success")
             QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
         else
             QVERIFY(connAckData.reasonCode == ReasonCodes::NotAuthorized);
+    }
+}
+
+/**
+ * There was a crash when doing session stuff with a client that was rejected by exception
+ * in continuationOfAuthentication (by duplicate session id between different users).
+ */
+void MainTests::testFailedAsyncClientCrashOnSession()
+{
+    ConfFileTemp confFile;
+    confFile.writeLine("plugin plugins/libtest_plugin.so.0.0.1");
+    confFile.closeFile();
+
+    std::vector<std::string> args {"--config-file", confFile.getFilePath()};
+
+    cleanup();
+    init(args);
+
+    std::list<FlashMQTestClient> clients;
+
+    clients.emplace_back();
+    clients.back().start();
+    clients.back().connectClient(ProtocolVersion::Mqtt5, false, 120, [&](Connect &connect) {
+            connect.username = "async1";
+            connect.password = "success";
+            connect.clientid = "duplicate";
+        }, 21883);
+
+    clients.emplace_back();
+    clients.back().start();
+    clients.back().connectClient(ProtocolVersion::Mqtt5, false, 120, [&](Connect &connect) {
+            connect.username = "async2";
+            connect.password = "success";
+            connect.clientid = "duplicate";
+        }, 21883, false);
+
+    // Because it crashed, we don't have events to wait for.
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+
+    /*
+     * An if statement in a test is dodgy, but the underlying client was made weak after this
+     * test was written, so when the original problem occurs, the client hasn't disconnected nor expired.
+     */
+    if (!clients.back().clientExpired())
+    {
+        Publish pub("sdf", "wer", 2);
+        MqttPacket pubPack(ProtocolVersion::Mqtt5, pub);
+        if (pub.qos > 0)
+            pubPack.setPacketId(3);
+        clients.back().getClient()->writeMqttPacketAndBlameThisClient(pubPack);
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    // Test if the server still works after that.
+    clients.front().clearReceivedLists();
+    clients.front().publish("sdf", "sfd", 2);
+    auto ro = clients.front().receivedObjects.lock();
+    FMQ_VERIFY(!ro->receivedPackets.empty());
+    FMQ_COMPARE(ro->receivedPackets.back().packetType, PacketType::PUBCOMP);
+}
+
+/**
+ * We send a subscription directly after authentication, without waiting for it. These should be queued and dealt
+ * with after the login was approved.
+ */
+void MainTests::testAsyncWithImmediateFollowUpPackets()
+{
+    ConfFileTemp confFile;
+    confFile.writeLine("plugin plugins/libtest_plugin.so.0.0.1");
+    confFile.closeFile();
+
+    std::vector<std::string> args {"--config-file", confFile.getFilePath()};
+
+    cleanup();
+    init(args);
+
+    FlashMQTestClient client;
+    client.start();
+    client.connectClient(ProtocolVersion::Mqtt5, false, 120, [&](Connect &connect) {
+        connect.username = "async";
+        connect.password = "success";
+    }, 21883, false);
+
+    {
+        const uint16_t packet_id = 66;
+
+        Subscribe sub(client.getClient()->getProtocolVersion(), packet_id, "our/random/topic", 0);
+        MqttPacket subPack(sub);
+        client.getClient()->writeMqttPacketAndBlameThisClient(subPack);
+    }
+
+    client.waitForConnack();
+    client.getClient()->setAuthenticated(true);
+
+    {
+        auto ro = client.receivedObjects.lock();
+        FMQ_VERIFY(ro->receivedPackets.size() >= 1);
+        ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
+        QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
+    }
+
+    client.clearReceivedLists();
+
+    {
+        FlashMQTestClient client2;
+        client2.start();
+        client2.connectClient(ProtocolVersion::Mqtt311);
+        client2.publish("our/random/topic", "1Xs0QC5XInKLGHfm", 0);
+    }
+
+    client.waitForMessageCount(1);
+
+    {
+        auto ro = client.receivedObjects.lock();
+        MqttPacket &p = ro->receivedPublishes.front();
+        FMQ_COMPARE(p.getTopic(), "our/random/topic");
+        FMQ_COMPARE(p.getPayloadCopy(), "1Xs0QC5XInKLGHfm");
+    }
+}
+
+/**
+ * We're testing behavior that throws an internal FlashMQ exception in handling async auth, namely trying
+ * to take over session with a different username. An exception inside the plugin would not be a good test,
+ * because that is handled locally by the authentication.
+ */
+void MainTests::testAsyncWithException()
+{
+    ConfFileTemp confFile;
+    confFile.writeLine("plugin plugins/libtest_plugin.so.0.0.1");
+    confFile.closeFile();
+
+    std::vector<std::string> args {"--config-file", confFile.getFilePath()};
+
+    cleanup();
+    init(args);
+
+    // =========
+
+    for (ProtocolVersion p : {ProtocolVersion::Mqtt311, ProtocolVersion::Mqtt5})
+    {
+        FlashMQTestClient client1;
+        client1.start();
+        client1.connectClient(p, true, 600, [](Connect &connect) {
+            connect.clientid = "thesameclientid";
+            connect.username = "async0";
+            connect.password = "success";
+        });
+
+        {
+            auto ro = client1.receivedObjects.lock();
+            auto &pack = ro->receivedPackets.at(0);
+            FMQ_COMPARE(pack.packetType, PacketType::CONNACK);
+            ConnAckData ackData = pack.parseConnAckData();
+            FMQ_COMPARE(ackData.reasonCode, ReasonCodes::Success);
+        }
+
+        FlashMQTestClient client2;
+        client2.start();
+        client2.connectClient(p, true, 600, [](Connect &connect) {
+            connect.clientid = "thesameclientid";
+            connect.username = "async1";
+            connect.password = "success";
+        });
+
+        {
+            auto ro = client2.receivedObjects.lock();
+            auto &pack = ro->receivedPackets.at(0);
+            FMQ_COMPARE(pack.packetType, PacketType::CONNACK);
+            ConnAckData ackData = pack.parseConnAckData();
+            int expectedCode = p == ProtocolVersion::Mqtt5 ? static_cast<int>(ReasonCodes::NotAuthorized) : static_cast<int>(ConnAckReturnCodes::NotAuthorized);
+            FMQ_COMPARE(static_cast<int>(ackData.reasonCode), expectedCode);
+        }
     }
 }
 
@@ -522,6 +736,7 @@ void MainTests::testClientRemovalByPlugin()
         FlashMQTestClient sender;
         sender.start();
         sender.connectClient(ProtocolVersion::Mqtt5, false, 120);
+        const std::string sender_client_id = sender.getClientId();
 
         FlashMQTestClient receiver;
         receiver.start();
@@ -532,11 +747,12 @@ void MainTests::testClientRemovalByPlugin()
 
         sender.waitForDisconnectPacket();
 
-        QVERIFY(sender.receivedPackets.size() == 1);
-        QVERIFY(sender.receivedPackets.front().packetType == PacketType::DISCONNECT);
+        auto ro = sender.receivedObjects.lock();
+        QVERIFY(ro->receivedPackets.size() == 1);
+        QVERIFY(ro->receivedPackets.front().packetType == PacketType::DISCONNECT);
 
-        std::shared_ptr<SubscriptionStore> store = mainApp->getStore();
-        std::shared_ptr<Session> session = store->lockSession(sender.getClient()->getClientId());
+        std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
+        std::shared_ptr<Session> session = store->lockSession(sender_client_id);
 
         if (method == "removeclient")
         {
@@ -580,7 +796,10 @@ void MainTests::testSubscriptionRemovalByPlugin()
     sender.publish("a/b/c", "asdf", 0);
 
     receiver.waitForMessageCount(1);
-    QVERIFY(receiver.receivedPublishes.size() == 1);
+    {
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPublishes.size() == 1);
+    }
 
     receiver.clearReceivedLists();
     sender.clearReceivedLists();
@@ -600,7 +819,10 @@ void MainTests::testSubscriptionRemovalByPlugin()
     usleep(200000);
     receiver.waitForMessageCount(0);
 
-    QVERIFY(receiver.receivedPublishes.empty());
+    {
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPublishes.empty());
+    }
 }
 
 void MainTests::testPublishByPlugin()
@@ -629,13 +851,15 @@ void MainTests::testPublishByPlugin()
 
     receiver.waitForMessageCount(2);
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 2);
+    auto ro = receiver.receivedObjects.lock();
 
-    QVERIFY(std::any_of(receiver.receivedPublishes.begin(), receiver.receivedPublishes.end(), [](MqttPacket &p) {
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 2);
+
+    QVERIFY(std::any_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [](MqttPacket &p) {
         return p.getTopic() == "boo";
     }));
 
-    QVERIFY(std::any_of(receiver.receivedPublishes.begin(), receiver.receivedPublishes.end(), [](MqttPacket &p) {
+    QVERIFY(std::any_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [](MqttPacket &p) {
         return p.getTopic() == "generated/topic";
             }));
 }
@@ -673,17 +897,23 @@ void MainTests::testChangePublish()
 
         receiver.waitForMessageCount(1);
 
-        MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
-        MYCASTCOMPARE(receiver.receivedPublishes.front().getTopic(), "changed");
-        MYCASTCOMPARE(receiver.receivedPublishes.front().getPayloadCopy(), "hello");
-        MYCASTCOMPARE(receiver.receivedPublishes.front().getQos(), 2);
+        {
+            auto ro = receiver.receivedObjects.lock();
+            MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+            MYCASTCOMPARE(ro->receivedPublishes.front().getTopic(), "changed");
+            MYCASTCOMPARE(ro->receivedPublishes.front().getPayloadCopy(), "hello");
+            MYCASTCOMPARE(ro->receivedPublishes.front().getQos(), 2);
+        }
 
         receiver_of_pattern.waitForMessageCount(1);
 
-        MYCASTCOMPARE(receiver_of_pattern.receivedPublishes.size(), 1);
-        MYCASTCOMPARE(receiver_of_pattern.receivedPublishes.front().getTopic(), "changed");
-        MYCASTCOMPARE(receiver_of_pattern.receivedPublishes.front().getPayloadCopy(), "hello");
-        MYCASTCOMPARE(receiver_of_pattern.receivedPublishes.front().getQos(), 2);
+        {
+            auto ro = receiver_of_pattern.receivedObjects.lock();
+            MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+            MYCASTCOMPARE(ro->receivedPublishes.front().getTopic(), "changed");
+            MYCASTCOMPARE(ro->receivedPublishes.front().getPayloadCopy(), "hello");
+            MYCASTCOMPARE(ro->receivedPublishes.front().getQos(), 2);
+        }
     }
 }
 
@@ -711,8 +941,11 @@ void MainTests::testPluginOnDisconnect()
     client.disconnect(ReasonCodes::Success);
 
     receiver.waitForMessageCount(1);
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
-    QCOMPARE(receiver.receivedPublishes.front().getTopic(), "disconnect/confirmed");
+    {
+        auto ro = receiver.receivedObjects.lock();
+        MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+        QCOMPARE(ro->receivedPublishes.front().getTopic(), "disconnect/confirmed");
+    }
 }
 
 void MainTests::testPluginGetClientAddress()
@@ -743,14 +976,17 @@ void MainTests::testPluginGetClientAddress()
     }
     catch(std::exception &e)
     {
-        MYCASTCOMPARE(receiver.receivedPublishes.size(), 2);
+        auto ro = receiver.receivedObjects.lock();
+        MYCASTCOMPARE(ro->receivedPublishes.size(), 2);
     }
 
-    QCOMPARE(receiver.receivedPublishes[0].getTopic(), "getaddresstest/address");
-    QCOMPARE(receiver.receivedPublishes[0].getPayloadCopy(), "127.0.0.1");
+    auto ro = receiver.receivedObjects.lock();
 
-    QCOMPARE(receiver.receivedPublishes[1].getTopic(), "getaddresstest/family");
-    QCOMPARE(receiver.receivedPublishes[1].getPayloadCopy(), "AF_INET");
+    QCOMPARE(ro->receivedPublishes[0].getTopic(), "getaddresstest/address");
+    QCOMPARE(ro->receivedPublishes[0].getPayloadCopy(), "127.0.0.1");
+
+    QCOMPARE(ro->receivedPublishes[1].getTopic(), "getaddresstest/family");
+    QCOMPARE(ro->receivedPublishes[1].getPayloadCopy(), "AF_INET");
 }
 
 void MainTests::testPluginMainInit()
@@ -777,8 +1013,10 @@ void MainTests::testPluginMainInit()
 
     receiver.waitForMessageCount(1);
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
-    MYCASTCOMPARE(receiver.receivedPublishes.front().getTopic(), "check_main_init_presence_confirmed");
+    auto ro = receiver.receivedObjects.lock();
+
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+    MYCASTCOMPARE(ro->receivedPublishes.front().getTopic(), "check_main_init_presence_confirmed");
 }
 
 void MainTests::testAsyncCurl()
@@ -799,10 +1037,9 @@ void MainTests::testAsyncCurl()
         connect.password = "boo";
     });
 
-    QVERIFY(client.receivedPackets.size() == 1);
-
-    ConnAckData connAckData = client.receivedPackets.front().parseConnAckData();
-
+    auto ro = client.receivedObjects.lock();
+    QVERIFY(ro->receivedPackets.size() == 1);
+    ConnAckData connAckData = ro->receivedPackets.front().parseConnAckData();
     QVERIFY(connAckData.reasonCode == ReasonCodes::Success);
 }
 
@@ -831,7 +1068,8 @@ void MainTests::testSubscribeWithoutRetainedDelivery()
         receiver.subscribe(topic, 0);
 
         receiver.waitForMessageCount(1);
-        MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
+        auto ro = receiver.receivedObjects.lock();
+        MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
     }
 
     ConfFileTemp confFile;
@@ -864,14 +1102,21 @@ void MainTests::testSubscribeWithoutRetainedDelivery()
     receiver.subscribe(topic, 0);
 
     usleep(250000);
-    QVERIFY(receiver.receivedPublishes.empty());
+
+    {
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPublishes.empty());
+    }
 
     sender.publish("retaintopic/one/two/three", "on-line payload", 0);
 
     receiver.waitForMessageCount(1);
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
-    QVERIFY(receiver.receivedPublishes.front().getPayloadView() == "on-line payload");
+    {
+        auto ro = receiver.receivedObjects.lock();
+        MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+        QVERIFY(ro->receivedPublishes.front().getPayloadView() == "on-line payload");
+    }
 }
 
 void MainTests::testDontUpgradeWildcardDenyMode()
@@ -906,14 +1151,21 @@ void MainTests::testDontUpgradeWildcardDenyMode()
     receiver.subscribe("#", 0);
 
     usleep(250000);
-    QVERIFY(receiver.receivedPublishes.empty());
+
+    {
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPublishes.empty());
+    }
 
     sender.publish("retaintopic/one/two/three", "on-line payload", 0);
 
     receiver.waitForMessageCount(1);
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
-    QVERIFY(receiver.receivedPublishes.front().getPayloadView() == "on-line payload");
+    {
+        auto ro = receiver.receivedObjects.lock();
+        MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+        QVERIFY(ro->receivedPublishes.front().getPayloadView() == "on-line payload");
+    }
 }
 
 void MainTests::testAlsoDontApproveOnErrorInPluginWithWildcardDenyMode()
@@ -962,12 +1214,20 @@ void MainTests::testAlsoDontApproveOnErrorInPluginWithWildcardDenyMode()
     QVERIFY(suback_errored);
 
     usleep(250000);
-    QVERIFY(receiver.receivedPublishes.empty());
+
+    {
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPublishes.empty());
+    }
 
     sender.publish("retaintopic/one/two/three", "on-line payload", 0);
 
     usleep(250000);
-    QVERIFY(receiver.receivedPublishes.empty());
+
+    {
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPublishes.empty());
+    }
 }
 
 void MainTests::testDenyWildcardSubscription()
@@ -1014,6 +1274,51 @@ void MainTests::testDenyWildcardSubscription()
     }
 
     QVERIFY(suback_errored);
+}
+
+void MainTests::testUserPropertiesPresent()
+{
+    ConfFileTemp confFile;
+    confFile.writeLine("plugin plugins/libtest_plugin.so.0.0.1");
+    confFile.closeFile();
+
+    std::vector<std::string> args {"--config-file", confFile.getFilePath()};
+
+    cleanup();
+    init(args);
+
+    FlashMQTestClient sender;
+    FlashMQTestClient receiver;
+
+    sender.start();
+    receiver.start();
+
+    const std::string payload = "werwer payload";
+    const std::string topic = "test_user_property";
+
+    sender.connectClient(ProtocolVersion::Mqtt5);
+
+    receiver.connectClient(ProtocolVersion::Mqtt5, true, 0, [] (Connect &connect){
+        connect.clientid = "qq5HD9s9VDomlF2l";
+    });
+    receiver.subscribe(topic, 0);
+
+    Publish pub1(topic, payload, 0);
+    pub1.addUserProperty("myprop", "myval");
+    sender.publish(pub1);
+
+    receiver.waitForMessageCount(1);
+
+    auto ro = receiver.receivedObjects.lock();
+
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+    QVERIFY(ro->receivedPublishes.front().getPayloadView() == payload);
+    QVERIFY(ro->receivedPublishes.front().getUserProperties() != nullptr);
+
+    auto props = ro->receivedPublishes.front().getUserProperties();
+    QVERIFY(std::any_of(props->begin(), props->end(), [](std::pair<std::string, std::string> &p) {
+        return p.first == "myprop" && p.second == "myval";
+    }));
 }
 
 

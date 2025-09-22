@@ -15,12 +15,11 @@ See LICENSE for license details.
 #include "utils.h"
 #include "exceptions.h"
 
-void do_thread_work(ThreadData *threadData)
+void do_thread_work(std::shared_ptr<ThreadData> threadData)
 {
     maskAllSignalsCurrentThread();
 
-    int epoll_fd = threadData->epollfd;
-    ThreadGlobals::assign(&threadData->authentication);
+    int epoll_fd = threadData->getEpollFd();
     ThreadGlobals::assignThreadData(threadData);
     ThreadGlobals::assignSettings(&threadData->settingsLocalCopy);
 
@@ -46,8 +45,12 @@ void do_thread_work(ThreadData *threadData)
         instance->quit();
     }
 
+    std::vector<ReadyClient> ready_clients;
+
     while (threadData->running)
     {
+        VectorClearGuard clear_ready_clients(ready_clients);
+
         const uint32_t next_task_delay = threadData->delayedTasks.getTimeTillNext();
         const uint32_t epoll_wait_time = std::min<uint32_t>(next_task_delay, 100);
 
@@ -72,14 +75,15 @@ void do_thread_work(ThreadData *threadData)
             if (fd == threadData->taskEventFd)
             {
                 uint64_t eventfd_value = 0;
-                check<std::runtime_error>(read(fd, &eventfd_value, sizeof(uint64_t)));
+                if (read(fd, &eventfd_value, sizeof(uint64_t)) < 0)
+                    logger->log(LOG_ERROR) << "Error reading taskEventFd: " << strerror(errno);
 
                 std::list<std::function<void()>> copiedTasks;
 
                 {
-                    std::lock_guard<std::mutex> locker(threadData->taskQueueMutex);
-                    copiedTasks = std::move(threadData->taskQueue);
-                    threadData->taskQueue.clear();
+                    auto task_queue_locked = threadData->taskQueue.lock();
+                    copiedTasks = std::move(*task_queue_locked);
+                    task_queue_locked->clear();
                 }
 
                 for(auto &f : copiedTasks)
@@ -95,23 +99,67 @@ void do_thread_work(ThreadData *threadData)
                     }
                 }
 
-                continue;
-            }
-
-            std::shared_ptr<Client> client = threadData->getClient(fd);
-
-            if (__builtin_expect(!client, 0))
-            {
-                // If the fd is not a client, it may be an externally monitored fd, from the plugin.
-                auto pos = threadData->externalFds.find(fd);
-                if (pos != threadData->externalFds.end())
+                try
                 {
-                    std::weak_ptr<void> &p = pos->second;
-                    threadData->authentication.fdReady(fd, cur_ev.events, p);
+                    threadData->setQueuedRetainedMessages();
+                }
+                catch (std::exception &ex)
+                {
+                    Logger *logger = Logger::getInstance();
+                    logger->log(LOG_ERR) << "Error in setting queued retained messages: " << ex.what() << ". This shouldn't "
+                                         << "happen and is likely a bug. Clearing the queue for safety.";
+                    threadData->clearQueuedRetainedMessages();
+                }
+            }
+            else if (fd == threadData->disconnectingAllEventFd)
+            {
+                /*
+                 * This block (and related) ensures all the clients get processed at least once when a shutdown
+                 * is initiated, so that all clients (that can), are sent a disconnect packet.
+                 */
+
+                uint64_t eventfd_value = 0;
+                if (read(fd, &eventfd_value, sizeof(uint64_t)) < 0)
+                    logger->log(LOG_ERROR) << "Error reading event fd: " << strerror(errno);
+
+                for (std::weak_ptr<Client> &wc : threadData->disconnectingClients)
+                {
+                    std::shared_ptr<Client> c = wc.lock();
+
+                    if (!c)
+                        continue;
+
+                    ready_clients.emplace_back(EPOLLOUT, std::move(c));
                 }
 
-                continue;
+                threadData->disconnectingClients.clear();
+                threadData->queueQuit();
             }
+            else
+            {
+                ready_clients.emplace_back(static_cast<uint32_t>(cur_ev.events), threadData->getClient(fd));
+
+                if (__builtin_expect(!ready_clients.back().client, 0))
+                {
+                    ready_clients.pop_back();
+
+                    // If the fd is not a client, it may be an externally monitored fd, from the plugin.
+                    auto pos = threadData->externalFds.find(fd);
+                    if (pos != threadData->externalFds.end())
+                    {
+                        std::weak_ptr<void> &p = pos->second;
+                        threadData->authentication.fdReady(fd, cur_ev.events, p);
+                    }
+                }
+            }
+        }
+
+        for (ReadyClient &ready_client : ready_clients)
+        {
+            std::shared_ptr<Client> &client = ready_client.client;
+
+            if (!client)
+                continue;
 
             try
             {
@@ -126,7 +174,7 @@ void do_thread_work(ThreadData *threadData)
                 {
                     int error = 0;
                     socklen_t optlen = sizeof(int);
-                    int rc = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &optlen);
+                    int rc = getsockopt(client->getFd(), SOL_SOCKET, SO_ERROR, &error, &optlen);
 
                     if (rc == 0 && error == 0)
                     {
@@ -138,9 +186,19 @@ void do_thread_work(ThreadData *threadData)
 
                     continue;
                 }
-                if (cur_ev.events & (EPOLLERR | EPOLLHUP))
+                if (ready_client.events & EPOLLHUP)
                 {
-                    client->setDisconnectReason("epoll says socket is in ERR or HUP state.");
+                    client->setDisconnectReason("Hang up");
+                }
+                if (ready_client.events & EPOLLERR)
+                {
+                    int error = 0;
+                    socklen_t errlen = sizeof(error);
+                    if (getsockopt(client->getFd(), SOL_SOCKET, SO_ERROR, &error, &errlen) == 0)
+                    {
+                        client->setDisconnectReason(strerror(error));
+                    }
+
                     threadData->removeClient(client);
                     continue;
                 }
@@ -149,10 +207,17 @@ void do_thread_work(ThreadData *threadData)
                     client->startOrContinueSslHandshake();
                     continue;
                 }
-                if ((cur_ev.events & EPOLLIN) || ((cur_ev.events & EPOLLOUT) && client->getSslReadWantsWrite()))
+                if (__builtin_expect((ready_client.events & EPOLLOUT) && client->hasAsyncAuthResult(), 0))
+                {
+                    const std::unique_ptr<AsyncAuthResult> auth = client->stealAsyncAuthResult();
+
+                    if (auth)
+                        threadData->continuationOfAuthentication(client, auth->result, auth->authMethod, auth->authData);
+                }
+                if ((ready_client.events & EPOLLIN) || ((ready_client.events & EPOLLOUT) && client->getSslReadWantsWrite()))
                 {
                     VectorClearGuard vectorClear(packetQueueIn);
-                    bool readSuccess = client->readFdIntoBuffer();
+                    const DisconnectStage disconnect = client->readFdIntoBuffer();
                     client->bufferToMqttPackets(packetQueueIn, client);
 
                     for (MqttPacket &packet : packetQueueIn)
@@ -162,25 +227,24 @@ void do_thread_work(ThreadData *threadData)
                             client->onPacketReceived(packet);
                         else
 #endif
-                        packet.handle();
+                        if (packet.handle(client) == HandleResult::Defer)
+                        {
+                            client->addPacketToAfterAsyncQueue(std::move(packet));
+                        }
                     }
 
-                    if (!readSuccess)
+                    if (disconnect == DisconnectStage::Now)
                     {
                         client->setDisconnectReason("socket disconnect detected");
                         threadData->removeClient(client);
                         continue;
                     }
                 }
-                if ((cur_ev.events & EPOLLOUT) || ((cur_ev.events & EPOLLIN) && client->getSslWriteWantsRead()))
+                if ((ready_client.events & EPOLLOUT) || ((ready_client.events & EPOLLIN) && client->getSslWriteWantsRead()))
                 {
-                    if (!client->writeBufIntoFd())
-                    {
-                        threadData->removeClient(client);
-                        continue;
-                    }
+                    client->writeBufIntoFd();
 
-                    if (client->readyForDisconnecting())
+                    if (client->getDisconnectStage() == DisconnectStage::Now)
                     {
                         threadData->removeClient(client);
                         continue;
@@ -198,11 +262,11 @@ void do_thread_work(ThreadData *threadData)
                     {
                         ConnAck connAck(client->getProtocolVersion(), ex.reasonCode);
 
-                        if (connAck.supported_reason_code)
+                        if (connAck.supported_reason_code && !client->isOutgoingConnection())
                         {
                             MqttPacket p(connAck);
                             client->writeMqttPacket(p);
-                            client->setReadyForDisconnect();
+                            client->setDisconnectStage(DisconnectStage::SendPendingAppData);
                         }
                         else
                         {
@@ -214,7 +278,7 @@ void do_thread_work(ThreadData *threadData)
                         Disconnect d(client->getProtocolVersion(), ex.reasonCode);
                         MqttPacket p(d);
                         client->writeMqttPacket(p);
-                        client->setReadyForDisconnect();
+                        client->setDisconnectStage(DisconnectStage::SendPendingAppData);
 
                         // When a client's TCP buffers are full (when the client is gone, for instance), EPOLLOUT will never be
                         // reported. In those cases, the client is not removed; not until the keep-alive mechanism anyway. Is
@@ -245,7 +309,7 @@ void do_thread_work(ThreadData *threadData)
             catch(std::exception &ex)
             {
                 client->setDisconnectReason(ex.what());
-                logger->logf(LOG_ERR, "Packet read/write error: %s. Removing client.", ex.what());
+                logger->log(LOG_ERR) << "Packet read/write error: " << ex.what() << ". Removing client " << client->repr();
                 threadData->removeClient(client);
             }
         }
@@ -262,4 +326,11 @@ void do_thread_work(ThreadData *threadData)
     }
 
     threadData->finished = true;
+}
+
+ReadyClient::ReadyClient(uint32_t events, std::shared_ptr<Client> &&client) :
+    events(events),
+    client(std::move(client))
+{
+
 }

@@ -30,6 +30,9 @@ See LICENSE for license details.
 #include "iowrapper.h"
 #include "bridgeconfig.h"
 #include "enums.h"
+#include "fdmanaged.h"
+#include "mutexowned.h"
+#include "fmqssl.h"
 
 #include "publishcopyfactory.h"
 
@@ -48,62 +51,94 @@ struct StowedClientRegistrationData
     StowedClientRegistrationData(bool clean_start, uint16_t clientReceiveMax, uint32_t sessionExpiryInterval);
 };
 
+enum class DisconnectStage
+{
+    NotInitiated,
+    SendPendingAppData, // Set this before making a client ready to write, and EPOLLOUT will take care of it.
+    Now
+};
+
+struct AsyncAuthResult
+{
+    AuthResult result;
+    std::string authMethod;
+    std::string authData;
+
+public:
+    AsyncAuthResult(AuthResult result, const std::string authMethod, const std::string &authData);
+};
+
 class Client
 {
+    struct OutgoingTopicAliases
+    {
+        uint16_t cur_alias = 0;
+        std::unordered_map<std::string, uint16_t> aliases;
+    };
+
+    struct WriteBuf
+    {
+        CirBuf buf;
+        bool readyForWriting = false;
+
+        WriteBuf(size_t size);
+    };
+
     friend class IoWrapper;
 
-    int fd;
+    FdManaged fd;
     bool fuzzMode = false;
 
     ProtocolVersion protocolVersion = ProtocolVersion::None;
 
     uint32_t maxOutgoingPacketSize;
     const uint32_t maxIncomingPacketSize;
+    std::optional<uint32_t> maxBufSizeOverride;
+    uint8_t maxQos = 2;
+    Mqtt3QoSExceedAction mqtt3QoSExceedAction = Mqtt3QoSExceedAction::Disconnect;
 
     uint16_t maxOutgoingTopicAliasValue = 0;
     uint16_t maxIncomingTopicAliasValue = 0;
 
     IoWrapper ioWrapper;
     std::string transportStr;
-    std::string address;
 
     CirBuf readbuf;
-    CirBuf writebuf;
+    MutexOwned<WriteBuf> writebuf;
 
     bool authenticated = false;
     bool connectPacketSeen = false;
-    bool readyForWriting = false;
     bool readyForReading = true;
-    bool disconnectWhenBytesWritten = false;
-    bool disconnecting = false;
+    DisconnectStage disconnectStage = DisconnectStage::NotInitiated;
     bool outgoingConnection = false;
     bool outgoingConnectionEstablished = false;
-    bool bridge = false;
+    ClientType clientType = ClientType::Normal;
     bool supportsRetained = true; // Interestingly, only SERVERS can tell CLIENTS they don't support it (in CONNACK). The CONNECT packet has no field for it.
     std::string disconnectReason;
     std::chrono::time_point<std::chrono::steady_clock> lastActivity = std::chrono::steady_clock::now();
 
+    std::string ssl_version;
     std::string clientid;
     std::string username;
+    std::optional<std::string> fmq_client_group_id;
     uint16_t keepalive = 10;
     bool clean_start = false;
     X509ClientVerification x509ClientVerification = X509ClientVerification::None;
     AllowListenerAnonymous allowAnonymousOverride = AllowListenerAnonymous::None;
+
+    std::unique_ptr<std::string> acmeRedirectUrl;
 
     std::shared_ptr<WillPublish> stagedWillPublish;
     std::shared_ptr<WillPublish> willPublish;
 
     const int epoll_fd;
     std::weak_ptr<ThreadData> threadData; // The thread (data) that this client 'lives' in.
-    std::mutex writeBufMutex;
 
     std::shared_ptr<Session> session;
 
     std::unordered_map<uint16_t, std::string> incomingTopicAliases;
 
-    uint16_t curOutgoingTopicAlias = 0;
-    std::unordered_map<std::string, uint16_t> outgoingTopicAliases;
-    std::mutex outgoingTopicAliasMutex;
+    MutexOwned<OutgoingTopicAliases> outgoingTopicAliases;
 
     std::string extendedAuthenticationMethod;
     std::unique_ptr<ConnAck> stagedConnack;
@@ -112,21 +147,30 @@ class Client
 
     Logger *logger = Logger::getInstance();
 
-    sockaddr_in6 addr;
+    FMQSockaddr addr;
 
     std::weak_ptr<BridgeState> bridgeState;
 
+    bool asyncAuthenticating = false;
+    std::unique_ptr<std::vector<MqttPacket>> packetQueueAfterAsync;
+    std::unique_ptr<AsyncAuthResult> asyncAuthResult;
+
     void setReadyForWriting(bool val);
+    void setReadyForWriting(bool val, MutexLocked<WriteBuf> &writebuf);
     void setReadyForReading(bool val);
     void setAddr(const std::string &address);
 
 public:
-    Client(int fd, std::shared_ptr<ThreadData> threadData, SSL *ssl, bool websocket, bool haproxy, struct sockaddr *addr, const Settings &settings, bool fuzzMode=false);
+    uint8_t preAuthPacketCounter = 0;
+
+    Client(
+        ClientType type, int fd, std::shared_ptr<ThreadData> threadData, FmqSsl &&ssl, ConnectionProtocol connectionProtocol, bool haproxy,
+        const struct sockaddr *addr, const Settings &settings, bool fuzzMode=false);
     Client(const Client &other) = delete;
     Client(Client &&other) = delete;
     ~Client();
 
-    int getFd() { return fd;}
+    int getFd() { return fd.get();}
     bool isSslAccepted() const;
     bool isSsl() const;
     bool needsHaProxyParsing() const;
@@ -134,16 +178,21 @@ public:
     bool getSslReadWantsWrite() const;
     bool getSslWriteWantsRead() const;
     ProtocolVersion getProtocolVersion() const;
+    ConnectionProtocol getConnectionProtocol() const { return this->ioWrapper.getConnectionProtocol(); }
     void setProtocolVersion(ProtocolVersion version);
-    void connectToBridgeTarget(FMQSockaddr_in6 addr);
+    void connectToBridgeTarget(FMQSockaddr addr);
 
+    void setMaxBufSizeOverride(uint32_t val);
     void startOrContinueSslHandshake();
-    void markAsDisconnecting();
-    bool readFdIntoBuffer();
+    void setDisconnectStage(DisconnectStage val);
+    DisconnectStage readFdIntoBuffer();
+    bool tryAcmeRedirect();
+    void respondWithRedirectURL(const std::string &request);
     void bufferToMqttPackets(std::vector<MqttPacket> &packetQueueIn, std::shared_ptr<Client> &sender);
-    void setClientProperties(ProtocolVersion protocolVersion, const std::string &clientId, const std::string username, bool connectPacketSeen, uint16_t keepalive);
-    void setClientProperties(ProtocolVersion protocolVersion, const std::string &clientId, const std::string username, bool connectPacketSeen, uint16_t keepalive,
-                             uint32_t maxOutgoingPacketSize, uint16_t maxOutgoingTopicAliasValue);
+    void setClientProperties(ProtocolVersion protocolVersion, const std::string &clientId, const std::optional<std::string> &fmq_client_group_id,
+                             const std::string username, bool connectPacketSeen, uint16_t keepalive);
+    void setClientProperties(ProtocolVersion protocolVersion, const std::string &clientId, const std::optional<std::string> &fmq_client_group_id,
+                             const std::string username, bool connectPacketSeen, uint16_t keepalive, uint32_t maxOutgoingPacketSize, uint16_t maxOutgoingTopicAliasValue);
     void setClientProperties(bool connectPacketSeen, uint16_t keepalive, uint32_t maxOutgoingPacketSize, uint16_t maxOutgoingTopicAliasValue, bool supportsRetained);
     void setWill(const std::string &topic, const std::string &payload, bool retain, uint8_t qos);
     void stageWill(WillPublish &&willPublish);
@@ -153,33 +202,33 @@ public:
     bool getAuthenticated() { return authenticated; }
     bool hasConnectPacketSeen() { return connectPacketSeen; }
     void setHasConnectPacketSeen() { connectPacketSeen = true; }
-    std::string &getClientId() { return this->clientid; }
+    const std::string &getClientId() { return this->clientid; }
     void setClientId(const std::string &id);
     const std::string &getUsername() const { return this->username; }
+    const std::optional<std::string> &getFmqClientGroupId() const { return this->fmq_client_group_id; }
     std::string &getMutableUsername();
     std::shared_ptr<WillPublish> &getWill() { return this->willPublish; }
     const std::shared_ptr<WillPublish> &getStagedWill() { return this->stagedWillPublish; }
-    void assignSession(std::shared_ptr<Session> &session);
+    void assignSession(const std::shared_ptr<Session> &session);
     std::shared_ptr<Session> getSession();
-    void resetSession();
     void setDisconnectReason(const std::string &reason);
     std::chrono::seconds getSecondsTillKeepAliveAction() const;
+    const std::optional<std::string> &getLocalPrefix() const;
+    const std::optional<std::string> &getRemotePrefix() const;
 
     void writeText(const std::string &text);
     void writePing();
     void writePingResp();
     void writeLoginPacket();
     PacketDropReason writeMqttPacket(const MqttPacket &packet);
-    PacketDropReason writeMqttPacketAndBlameThisClient(PublishCopyFactory &copyFactory, uint8_t max_qos, uint16_t packet_id, bool retain);
+    PacketDropReason writeMqttPacketAndBlameThisClient(
+        PublishCopyFactory &copyFactory, uint8_t max_qos, uint16_t packet_id, bool retain, uint32_t subscriptionIdentifier,
+        const std::optional<std::string> &topic_override);
     PacketDropReason writeMqttPacketAndBlameThisClient(const MqttPacket &packet);
-    bool writeBufIntoFd();
-    bool isBeingDisconnected() const { return disconnectWhenBytesWritten; }
-    bool readyForDisconnecting() const { return disconnectWhenBytesWritten && writebuf.usedBytes() == 0; }
+    void writeBufIntoFd();
+    DisconnectStage getDisconnectStage() const { return disconnectStage; }
 
-    // Do this before calling an action that makes this client ready for writing, so that the EPOLLOUT will handle it.
-    void setReadyForDisconnect() { disconnectWhenBytesWritten = true; }
-
-    const sockaddr *getAddr() const;
+    const FMQSockaddr &getAddr() const;
     std::string repr();
     std::string repr_endpoint();
     bool keepAliveExpired();
@@ -193,7 +242,6 @@ public:
     uint16_t getMaxIncomingTopicAliasValue() const;
 
     void sendOrQueueWill();
-    void serverInitiatedDisconnect(ReasonCodes reason);
 
     void setRegistrationData(bool clean_start, uint16_t client_receive_max, uint32_t sessionExpiryInterval);
     const std::unique_ptr<StowedClientRegistrationData> &getRegistrationData() const;
@@ -214,8 +262,8 @@ public:
     std::shared_ptr<BridgeState> getBridgeState();
     void setBridgeConnected();
     bool getOutgoingConnectionEstablished() const;
-    bool isBridge() const { return bridge; }
-    void setBridge(bool val);
+    ClientType getClientType() const { return clientType; }
+    void setClientType(ClientType val);
     bool isRetainedAvailable() const {return supportsRetained; };
 
 #ifdef TESTING
@@ -231,6 +279,22 @@ public:
     X509ClientVerification getX509ClientVerification() const;
     void setAllowAnonymousOverride(const AllowListenerAnonymous allow);
     AllowListenerAnonymous getAllowAnonymousOverride() const;
+    void setAcmeRedirect(const std::optional<std::string> &url);
+    const std::unique_ptr<std::string> &getAcmeRedirectUrl() const { return this->acmeRedirectUrl; };
+
+    void setAsyncAuthenticating() { this->asyncAuthenticating = true; }
+    bool getAsyncAuthenticating() const { return this->asyncAuthenticating; }
+    void addPacketToAfterAsyncQueue(MqttPacket &&p);
+    void handleAfterAsyncQueue(std::shared_ptr<Client> &sender);
+    void setAsyncAuthResult(const AsyncAuthResult &v);
+    bool hasAsyncAuthResult() const { return this->asyncAuthResult.operator bool() ; }
+    std::unique_ptr<AsyncAuthResult> stealAsyncAuthResult();
+    bool getCleanStart() const { return clean_start;}
+    Mqtt3QoSExceedAction getMqtt3QoSExceedAction() const { return this->mqtt3QoSExceedAction;}
+    void setMqtt3QoSExceedAction(Mqtt3QoSExceedAction action) { this->mqtt3QoSExceedAction = action;}
+    uint8_t getMaxQos() const { return this->maxQos; }
+    void setMaxQos(uint8_t qos) { this->maxQos = qos; }
+
 
 };
 

@@ -26,11 +26,12 @@ See LICENSE for license details.
 #include "threaddata.h"
 #include "subscriptionstore.h"
 #include "configfileparser.h"
-#include "timer.h"
 #include "scopedsocket.h"
 #include "oneinstancelock.h"
 #include "bridgeinfodb.h"
 #include "backgroundworker.h"
+#include "driftcounter.h"
+#include "globals.h"
 
 class MainApp
 {
@@ -44,25 +45,27 @@ class MainApp
 
     bool started = false;
     bool running = true;
-    std::vector<std::shared_ptr<ThreadData>> threads;
+    std::vector<ThreadDataOwner> threads;
     std::shared_ptr<SubscriptionStore> subscriptionStore;
     std::unique_ptr<ConfigFileParser> confFileParser;
-    std::list<std::function<void()>> taskQueue;
     int epollFdAccept = -1;
     int taskEventFd = -1;
     bool doConfigReload = false;
     bool doLogFileReOpen = false;
     bool doQuitAction = false;
     bool doMemoryTrim = false;
-    std::mutex eventMutex;
-    Timer timer;
+    QueuedTasks timed_tasks;
+
+    uint overloadLogCounter = 0;
+    DriftCounter drift;
+    std::chrono::milliseconds medianThreadDrift = std::chrono::milliseconds(0);
 
     Settings settings;
 
     std::list<std::shared_ptr<Listener>> listeners;
     std::unordered_map<int, ScopedSocket> activeListenSockets;
 
-    std::list<std::shared_ptr<BridgeConfig>> bridges;
+    std::unordered_map<std::string, BridgeConfig> bridgeConfigs;
     std::mutex quitMutex;
     std::string fuzzFilePath;
     OneInstanceLock oneInstanceLock;
@@ -76,6 +79,7 @@ class MainApp
     void loadConfig(bool reload);
     void reloadConfig();
     void reopenLogfile();
+    void reloadTimers(bool reload, const Settings &old_settings);
     static void doHelp(const char *arg);
     static void showLicense();
     std::list<ScopedSocket> createListenSocket(const std::shared_ptr<Listener> &listener);
@@ -85,17 +89,13 @@ class MainApp
     void queuepluginPeriodicEventAllThreads();
     void setFuzzFile(const std::string &fuzzFilePath);
     void queuePublishStatsOnDollarTopic();
-    static void saveState(const Settings &settings, const std::list<BridgeInfoForSerializing> &bridgeInfos, bool sleep_after_limit);
-    static void saveBridgeInfo(const std::string &filePath, const std::list<BridgeInfoForSerializing> &bridgeInfos);
-    void loadBridgeInfo();
     void saveStateInThread();
-    void queueSaveStateInThread();
     void queueSendQueuedWills();
     void waitForWillsQueued();
-    void waitForDisconnectsInitiated();
     void queueRetainedMessageExpiration();
-    void createBridge(std::shared_ptr<ThreadData> &thread, const std::shared_ptr<BridgeConfig> &bridgeConfig);
+    void sendBridgesToThreads();
     void queueBridgeReconnectAllThreads(bool alsoQueueNexts);
+    void queueInternalHeartbeat();
 
     MainApp(const std::string &configFilePath);
 public:
@@ -116,8 +116,6 @@ public:
     void queuePurgeSubscriptionTree();
     void queueMemoryTrim();
     void memoryTrim();
-
-    std::shared_ptr<SubscriptionStore> getSubscriptionStore();
 };
 
 #endif // MAINAPP_H

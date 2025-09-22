@@ -12,6 +12,7 @@ See LICENSE for license details.
 #include <unordered_map>
 #include <sys/sysinfo.h>
 #include <fstream>
+#include <random>
 
 #include "maintests.h"
 #include "testhelpers.h"
@@ -23,6 +24,8 @@ See LICENSE for license details.
 #include "threadlocalutils.h"
 #include "retainedmessagesdb.h"
 #include "utils.h"
+#include "exceptions.h"
+#include "flashmqtempdir.h"
 
 void MainTests::test_circbuf()
 {
@@ -110,7 +113,7 @@ void MainTests::test_circbuf_unwrapped_doubling()
     MYCASTCOMPARE(buf.head, 63);
     MYCASTCOMPARE(buf.freeSpace(), 0);
 
-    buf.doubleSize();
+    buf.doubleCapacity();
     tail = buf.tailPtr();
 
     for (int i = 0; i < w; i++)
@@ -175,7 +178,7 @@ void MainTests::test_circbuf_wrapped_doubling()
     buf.advanceHead(10);
     MYCASTCOMPARE(buf.head, 10);
 
-    buf.doubleSize();
+    buf.doubleCapacity();
 
     // The 88's that were appended at the start, should now appear at the end;
     for (int i = 64; i < 74; i++)
@@ -213,7 +216,7 @@ void MainTests::test_circbuf_full_wrapped_buffer_doubling()
 
     QVERIFY(true);
 
-    buf.doubleSize();
+    buf.doubleCapacity();
 
     // The places where value was 1 are the same
     for (int i = 10; i < 64; i++)
@@ -234,6 +237,29 @@ void MainTests::test_circbuf_full_wrapped_buffer_doubling()
     }
 
     QVERIFY(true);
+}
+
+void MainTests::test_cirbuf_vector_methods()
+{
+    std::vector<char> source(47);
+    getrandom(source.data(), source.size(), 0);
+
+    CirBuf target(8);
+
+    for (int i = 0; i < 4096; i++)
+    {
+        target.writerange(source.begin(), source.end());
+        FMQ_COMPARE(target.usedBytes(), source.size());
+        std::vector<char> peeked = target.peekAllToVector();
+        std::vector<char> reread = i % 2 == 0 ? target.readToVector(source.size()) : target.readAllToVector();
+        FMQ_COMPARE(reread, source);
+        FMQ_COMPARE(peeked, source);
+        FMQ_COMPARE(target.usedBytes(), static_cast<uint32_t>(0));
+        FMQ_COMPARE(target.freeSpace(), static_cast<uint32_t>(63));
+
+        if (i % 64 == 0)
+            target.resetCapacity(8);
+    }
 }
 
 void MainTests::test_validSubscribePath()
@@ -258,6 +284,11 @@ void MainTests::test_validSubscribePath()
     QVERIFY(!isValidSubscribePath("#//three"));
     QVERIFY(!isValidSubscribePath("#//+"));
     QVERIFY(!isValidSubscribePath("one/#/+"));
+
+    QVERIFY(!isValidSubscribePath("one/two#"));
+    QVERIFY(!isValidSubscribePath("one/two#/three"));
+    QVERIFY(!isValidSubscribePath("one/asdf+/+"));
+    QVERIFY(!isValidSubscribePath("+one/asdf+/+"));
 }
 
 void MainTests::test_various_packet_sizes()
@@ -286,9 +317,11 @@ void MainTests::test_various_packet_sizes()
                 sender.publish(topic, payload, 0);
                 receiver.waitForMessageCount(1, 2);
 
-                MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
+                auto ro = receiver.receivedObjects.lock();
 
-                MqttPacket &msg = receiver.receivedPublishes.front();
+                MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+
+                MqttPacket &msg = ro->receivedPublishes.front();
                 QCOMPARE(msg.getPayloadCopy(), payload);
                 QVERIFY(!msg.getRetain());
             }
@@ -759,7 +792,8 @@ void MainTests::test_utf8_compare_implementation()
 
     // Just something to look at. It prefixes lines with a red cross when the checker returns false. Note that this means you
     // don't see the difference between invalid UTF8 and valid but invalid for MQTT.
-    std::ofstream outfile("/tmp/flashmq_utf8_test_result.txt", std::ios::binary);
+    FlashMQTempDir tmpdir;
+    std::ofstream outfile(tmpdir.getPath() / "flashmq_utf8_test_result.txt", std::ios::binary);
 
     int line_count = 0;
     std::ifstream infile("UTF-8-test.txt", std::ios::binary);
@@ -829,12 +863,14 @@ void MainTests::testRetainedMessageDB()
             rm.publish.username = formatString("Username__%d", usernameCount++);
         }
 
-        RetainedMessagesDB db("/tmp/flashmqtests_retained.db");
+        FlashMQTempDir tmpdir;
+        auto dbpath = tmpdir.getPath() / "flashmqtests_retained.db";
+        RetainedMessagesDB db(dbpath);
         db.openWrite();
         db.saveData(messages);
         db.closeFile();
 
-        RetainedMessagesDB db2("/tmp/flashmqtests_retained.db");
+        RetainedMessagesDB db2(dbpath);
         db2.openRead();
         std::list<RetainedMessage> messagesLoaded = db2.readData();
         db2.closeFile();
@@ -872,7 +908,8 @@ void MainTests::testRetainedMessageDBNotPresent()
 {
     try
     {
-        RetainedMessagesDB db2("/tmp/flashmqtests_asdfasdfasdf.db");
+        FlashMQTempDir tmpdir;
+        RetainedMessagesDB db2(tmpdir.getPath() / "flashmqtests_asdfasdfasdf.db");
         db2.openRead();
         std::list<RetainedMessage> messagesLoaded = db2.readData();
         db2.closeFile();
@@ -896,13 +933,15 @@ void MainTests::testRetainedMessageDBEmptyList()
     try
     {
         std::vector<RetainedMessage> messages;
+        FlashMQTempDir tmpdir;
+        std::string dbpath = tmpdir.getPath() / "flashmqtests_retained.db";
 
-        RetainedMessagesDB db("/tmp/flashmqtests_retained.db");
+        RetainedMessagesDB db(dbpath);
         db.openWrite();
         db.saveData(messages);
         db.closeFile();
 
-        RetainedMessagesDB db2("/tmp/flashmqtests_retained.db");
+        RetainedMessagesDB db2(dbpath);
         db2.openRead();
         std::list<RetainedMessage> messagesLoaded = db2.readData();
         db2.closeFile();
@@ -921,23 +960,18 @@ void MainTests::testSavingSessions()
     try
     {
         Settings settings;
-        PluginLoader pluginLoader;
+        std::shared_ptr<PluginLoader> pluginLoader = std::make_shared<PluginLoader>();
         std::shared_ptr<SubscriptionStore> store(new SubscriptionStore());
         std::shared_ptr<ThreadData> t(new ThreadData(0, settings, pluginLoader));
 
-        // Kind of a hack...
-        Authentication auth(settings);
-        ThreadGlobals::assign(&auth);
-        ThreadGlobals::assignThreadData(t.get());
-
-        std::shared_ptr<Client> c1(new Client(0, t, nullptr, false, false, nullptr, settings, false));
-        c1->setClientProperties(ProtocolVersion::Mqtt5, "c1", "user1", true, 60);
+        std::shared_ptr<Client> c1(new Client(ClientType::Normal, 0, t, FmqSsl(), ConnectionProtocol::Mqtt, false, nullptr, settings, false));
+        c1->setClientProperties(ProtocolVersion::Mqtt5, "c1", {}, "user1", true, 60);
         store->registerClientAndKickExistingOne(c1, false, 512, 120);
         c1->getSession()->addIncomingQoS2MessageId(2);
         c1->getSession()->addIncomingQoS2MessageId(3);
 
-        std::shared_ptr<Client> c2(new Client(0, t, nullptr, false, false, nullptr, settings, false));
-        c2->setClientProperties(ProtocolVersion::Mqtt5, "c2", "user2", true, 60);
+        std::shared_ptr<Client> c2(new Client(ClientType::Normal, 0, t, FmqSsl(), ConnectionProtocol::Mqtt, false, nullptr, settings, false));
+        c2->setClientProperties(ProtocolVersion::Mqtt5, "c2", {}, "user2", true, 60);
         store->registerClientAndKickExistingOne(c2, false, 512, 120);
         c2->getSession()->addOutgoingQoS2MessageId(55);
         c2->getSession()->addOutgoingQoS2MessageId(66);
@@ -945,20 +979,20 @@ void MainTests::testSavingSessions()
         const std::string topic1 = "one/two/three";
         std::vector<std::string> subtopics;
         subtopics = splitTopic(topic1);
-        store->addSubscription(c1, subtopics, 0, true, false);
+        store->addSubscription(c1->getSession(), subtopics, 0, true, false, "", 0);
 
         const std::string topic2 = "four/five/six";
         subtopics = splitTopic(topic2);
-        store->addSubscription(c2, subtopics, 0, false, true);
-        store->addSubscription(c1, subtopics, 0, false, false);
+        store->addSubscription(c2->getSession(), subtopics, 0, false, true, "", 0);
+        store->addSubscription(c1->getSession(), subtopics, 0, false, false, "", 94612);
 
         const std::string topic3 = "";
         subtopics = splitTopic(topic3);
-        store->addSubscription(c2, subtopics, 0, false, false);
+        store->addSubscription(c2->getSession(), subtopics, 0, false, false, "", 0);
 
         const std::string topic4 = "#";
         subtopics = splitTopic(topic4);
-        store->addSubscription(c2, subtopics, 0, false, false);
+        store->addSubscription(c2->getSession(), subtopics, 0, false, false, "", 0);
 
         Publish publish("a/b/c", "Hello Barry", 1);
         publish.client_id = "ClientIdFromFakePublisher";
@@ -971,14 +1005,17 @@ void MainTests::testSavingSessions()
         c1.reset();
         MqttPacket publishPacket(ProtocolVersion::Mqtt5, publish);
         PublishCopyFactory fac(&publishPacket);
-        c1ses->writePacket(fac, 1, false);
+        c1ses->writePacket(fac, 1, false, 6268);
 
-        store->saveSessionsAndSubscriptions("/tmp/flashmqtests_sessions.db");
+        FlashMQTempDir tmpdir;
+        auto dbpath = tmpdir.getPath() / "flashmqtests_sessions.db";
+
+        store->saveSessionsAndSubscriptions(dbpath);
 
         usleep(1000000);
 
         std::shared_ptr<SubscriptionStore> store2(new SubscriptionStore());
-        store2->loadSessionsAndSubscriptions("/tmp/flashmqtests_sessions.db");
+        store2->loadSessionsAndSubscriptions(dbpath);
 
         MYCASTCOMPARE(store->sessionsById.size(), 2);
         MYCASTCOMPARE(store2->sessionsById.size(), 2);
@@ -987,26 +1024,30 @@ void MainTests::testSavingSessions()
         {
             std::shared_ptr<Session> &ses = pair.second;
             std::shared_ptr<Session> &ses2 = store2->sessionsById[pair.first];
+            MutexLocked<Session::QoSData> qos_locked = ses->qos.lock();
+            MutexLocked<Session::QoSData> qos_locked2 = ses2->qos.lock();
+
             QCOMPARE(pair.first, ses2->getClientId());
 
             QCOMPARE(ses->username, ses2->username);
             QCOMPARE(ses->client_id, ses2->client_id);
-            QCOMPARE(ses->incomingQoS2MessageIds, ses2->incomingQoS2MessageIds);
-            QCOMPARE(ses->outgoingQoS2MessageIds, ses2->outgoingQoS2MessageIds);
-            QCOMPARE(ses->nextPacketId, ses2->nextPacketId);
+            QCOMPARE(qos_locked->incomingQoS2MessageIds, qos_locked2->incomingQoS2MessageIds);
+            QCOMPARE(qos_locked->outgoingQoS2MessageIds, qos_locked2->outgoingQoS2MessageIds);
+            QCOMPARE(qos_locked->nextPacketId, qos_locked2->nextPacketId);
         }
 
         std::unordered_map<std::string, std::list<SubscriptionForSerializing>> store1Subscriptions;
-        store->getSubscriptions(&store->root, "", true, store1Subscriptions);
+        store1Subscriptions = store->getSubscriptions();
 
         std::unordered_map<std::string, std::list<SubscriptionForSerializing>> store2Subscriptions;
-        store2->getSubscriptions(&store->root, "", true, store2Subscriptions);
+        store2Subscriptions = store2->getSubscriptions();
 
         MYCASTCOMPARE(store1Subscriptions.size(), 4);
         MYCASTCOMPARE(store2Subscriptions.size(), 4);
 
         int noLocalCount = 0;
         int retainAsPublishedCount = 0;
+        int withSubscriptionIdentifierCount = 0;
 
         for(auto &pair : store1Subscriptions)
         {
@@ -1015,43 +1056,55 @@ void MainTests::testSavingSessions()
 
             QCOMPARE(subscList1.size(), subscList2.size());
 
-            auto subs1It = subscList1.begin();
-            auto subs2It = subscList2.begin();
-
-            while (subs1It != subscList1.end())
+            // They're not sorted/deterministic, so resorting to this.
+            for (SubscriptionForSerializing &one : subscList1)
             {
-                SubscriptionForSerializing &one = *subs1It;
-                SubscriptionForSerializing &two = *subs2It;
-                QCOMPARE(one.clientId, two.clientId);
-                QCOMPARE(one.qos, two.qos);
-                QCOMPARE(one.noLocal, two.noLocal);
-                QCOMPARE(one.retainAsPublished, two.retainAsPublished);
+                int match_count = 0;
+                for (SubscriptionForSerializing &two : subscList2)
+                {
+                    if (one.clientId != two.clientId)
+                        continue;
+                    match_count++;
 
-                if (two.noLocal)
-                    noLocalCount++;
+                    QCOMPARE(one.clientId, two.clientId);
+                    QCOMPARE(one.qos, two.qos);
+                    QCOMPARE(one.noLocal, two.noLocal);
+                    QCOMPARE(one.retainAsPublished, two.retainAsPublished);
+                    QCOMPARE(one.subscriptionidentifier, two.subscriptionidentifier);
 
-                if (two.retainAsPublished)
-                    retainAsPublishedCount++;
+                    if (two.noLocal)
+                        noLocalCount++;
 
-                subs1It++;
-                subs2It++;
+                    if (two.retainAsPublished)
+                        retainAsPublishedCount++;
+
+                    if (two.subscriptionidentifier > 0)
+                        withSubscriptionIdentifierCount++;
+                }
+                FMQ_COMPARE(match_count, 1);
+
             }
 
         }
 
         QVERIFY(noLocalCount > 0);
         QVERIFY(retainAsPublishedCount == 1);
+        FMQ_VERIFY(withSubscriptionIdentifierCount == 1);
 
         std::shared_ptr<Session> loadedSes = store2->sessionsById["c1"];
-        std::shared_ptr<QueuedPublish> queuedPublishLoaded = loadedSes->qosPacketQueue.popNext();
+        MutexLocked<Session::QoSData> qos_loaded_locked = loadedSes->qos.lock();
+        std::shared_ptr<QueuedPublish> queuedPublishLoaded = qos_loaded_locked->qosPacketQueue.popNext();
 
         QCOMPARE(queuedPublishLoaded->getPublish().topic, "a/b/c");
         QCOMPARE(queuedPublishLoaded->getPublish().payload, "Hello Barry");
         QCOMPARE(queuedPublishLoaded->getPublish().qos, 1);
         QCOMPARE(queuedPublishLoaded->getPublish().client_id, "ClientIdFromFakePublisher");
         QCOMPARE(queuedPublishLoaded->getPublish().username, "UsernameFromFakePublisher");
-        QCOMPARE(queuedPublishLoaded->getPublish().expiresAfter.count(), 9);
-        QCOMPARE(queuedPublishLoaded->getPublish().getAge().count(), 1);
+        QCOMPARE(queuedPublishLoaded->getPublish().expireInfo.value().expiresAfter.count(), 9);
+        const auto publish_age = queuedPublishLoaded->getPublish().getAge<std::chrono::milliseconds>().count();
+        FMQ_VERIFY(publish_age > 900);
+        FMQ_VERIFY(publish_age < 2100);
+        QCOMPARE(queuedPublishLoaded->getPublish().subscriptionIdentifierTesting, static_cast<uint32_t>(6268));
     }
     catch (std::exception &ex)
     {
@@ -1066,15 +1119,11 @@ void MainTests::testParsePacketHelper(const std::string &topic, uint8_t from_qos
     Settings settings;
     settings.logLevel = LogLevel::Info;
     std::shared_ptr<SubscriptionStore> store(new SubscriptionStore());
-    PluginLoader pluginLoader;
+    std::shared_ptr<PluginLoader> pluginLoader = std::make_shared<PluginLoader>();
     std::shared_ptr<ThreadData> t(new ThreadData(0, settings, pluginLoader));
 
-    // Kind of a hack...
-    Authentication auth(settings);
-    ThreadGlobals::assign(&auth);
-
-    std::shared_ptr<Client> dummyClient(new Client(0, t, nullptr, false, false, nullptr, settings, false));
-    dummyClient->setClientProperties(ProtocolVersion::Mqtt311, "qostestclient", "user1", true, 60);
+    std::shared_ptr<Client> dummyClient(new Client(ClientType::Normal, 0, t, FmqSsl(), ConnectionProtocol::Mqtt, false, nullptr, settings, false));
+    dummyClient->setClientProperties(ProtocolVersion::Mqtt311, "qostestclient", {}, "user1", true, 60);
     store->registerClientAndKickExistingOne(dummyClient, false, 512, 120);
 
     uint16_t packetid = 66;
@@ -1096,7 +1145,7 @@ void MainTests::testParsePacketHelper(const std::string &topic, uint8_t from_qos
         MqttPacket::bufferToMqttPackets(stagingBufOne, parsedPackets, dummyClient);
         QVERIFY(parsedPackets.size() == 1);
         MqttPacket parsedPacketOne = std::move(parsedPackets.front());
-        parsedPacketOne.parsePublishData();
+        parsedPacketOne.parsePublishData(dummyClient);
         if (retain) // A normal handled packet always has retain=0, so I force setting it here.
             parsedPacketOne.setRetain(true);
 
@@ -1125,9 +1174,77 @@ void MainTests::testParsePacket()
     }
 }
 
+/**
+ * @brief MainTests::testbufferToMqttPacketsFuzz perform a quick fuzz on parsing MQTT packets.
+ *
+ * There was some chatter about this function maybe crashing, so this test was added. Nothing
+ * could be reproduced, not even when running for hours.
+ */
+void MainTests::testbufferToMqttPacketsFuzz()
+{
+    Logger::getInstance()->setFlags(LogLevel::None, false);
+
+    Settings settings;
+    settings.logLevel = LogLevel::Info;
+    std::shared_ptr<SubscriptionStore> store(new SubscriptionStore());
+    std::shared_ptr<PluginLoader> pluginLoader = std::make_shared<PluginLoader>();
+    std::shared_ptr<ThreadData> t(new ThreadData(0, settings, pluginLoader));
+
+    settings.maxPacketSize = 32768;
+
+    std::shared_ptr<Client> dummyClient(new Client(ClientType::Normal, 0, t, FmqSsl(), ConnectionProtocol::Mqtt, false, nullptr, settings, false));
+    dummyClient->setClientProperties(ProtocolVersion::Mqtt311, "dummy", {}, "user1", true, 60);
+    store->registerClientAndKickExistingOne(dummyClient, false, 512, 120);
+
+    // To avoid the restriction on packet size for unauthenticated clients.
+    dummyClient->setAuthenticated(true);
+
+    // To avoid writing random MQTT headers that happen to say 'packet is 100 MB big' and will result in the parser
+    // thinking we are supposed to get more bytes, which will make it get stuck.
+    const ssize_t len = settings.maxPacketSize * 2;
+
+    std::vector<uint8_t> randombuf(len);
+
+    CirBuf stagingBuf(len);
+
+    size_t protocol_error_count = 0;
+    size_t parsed_packet_count = 0;
+
+    const auto then = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    for (auto now = std::chrono::steady_clock::now(); now < then; now = std::chrono::steady_clock::now())
+    {
+        if (getrandom(randombuf.data(), len, 0) != len)
+            throw std::runtime_error("Random error");
+
+        std::vector<MqttPacket> parsedPackets;
+        stagingBuf.ensureFreeSpace(len);
+        stagingBuf.write(randombuf.data(), len);
+
+        try
+        {
+            MqttPacket::bufferToMqttPackets(stagingBuf, parsedPackets, dummyClient);
+            parsed_packet_count += parsedPackets.size();
+            FMQ_VERIFY(true);
+        }
+        catch (ProtocolError&)
+        {
+            stagingBuf.reset();
+            protocol_error_count++;
+            FMQ_VERIFY(true);
+        }
+        catch (std::exception&)
+        {
+            FMQ_VERIFY(false);
+        }
+    }
+
+    std::cout << std::endl << "Flash-fuzzing bufferToMqttPackets done. Parsed packets: "
+              << parsed_packet_count << ". Protocol errors: " << protocol_error_count << std::endl;
+}
+
 void testDowngradeQoSOnSubscribeHelper(const uint8_t pub_qos, const uint8_t sub_qos)
 {
-    std::vector<ProtocolVersion> protocols {ProtocolVersion::Mqtt311, ProtocolVersion::Mqtt5};
+    std::vector<ProtocolVersion> protocols {ProtocolVersion::Mqtt31, ProtocolVersion::Mqtt311, ProtocolVersion::Mqtt5};
 
     for (const ProtocolVersion senderVersion : protocols)
     {
@@ -1150,8 +1267,10 @@ void testDowngradeQoSOnSubscribeHelper(const uint8_t pub_qos, const uint8_t sub_
 
             receiver.waitForMessageCount(1);
 
-            MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
-            MqttPacket &recv = receiver.receivedPublishes.front();
+            auto ro = receiver.receivedObjects.lock();
+
+            MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+            MqttPacket &recv = ro->receivedPublishes.front();
 
             const uint8_t expected_qos = std::min<const uint8_t>(pub_qos, sub_qos);
             QVERIFY2(recv.getQos() == expected_qos, formatString("Failure: received QoS is %d. Published is %d. Subscribed as %d. Expected QoS is %d",
@@ -1256,33 +1375,41 @@ void MainTests::testNotMessingUpQosLevels()
             testContextReceiver4.waitForMessageCount(1);
             testContextReceiver5.waitForMessageCount(1);
 
-            MYCASTCOMPARE(testContextReceiver1.receivedPublishes.size(), 1);
-            MYCASTCOMPARE(testContextReceiver2.receivedPublishes.size(), 1);
-            MYCASTCOMPARE(testContextReceiver3.receivedPublishes.size(), 1);
-            MYCASTCOMPARE(testContextReceiver4.receivedPublishes.size(), 1);
-            MYCASTCOMPARE(testContextReceiver5.receivedPublishes.size(), 1);
-            MYCASTCOMPARE(testContextReceiverMqtt3.receivedPublishes.size(), 1);
-            MYCASTCOMPARE(testContextReceiverMqtt5.receivedPublishes.size(), 1);
+            auto testContextReceiver1_ro = testContextReceiver1.receivedObjects.lock();
+            auto testContextReceiver2_ro = testContextReceiver2.receivedObjects.lock();
+            auto testContextReceiver3_ro = testContextReceiver3.receivedObjects.lock();
+            auto testContextReceiver4_ro = testContextReceiver4.receivedObjects.lock();
+            auto testContextReceiver5_ro = testContextReceiver5.receivedObjects.lock();
+            auto testContextReceiverMqtt3_ro = testContextReceiverMqtt3.receivedObjects.lock();
+            auto testContextReceiverMqtt5_ro = testContextReceiverMqtt5.receivedObjects.lock();
 
-            QCOMPARE(testContextReceiver1.receivedPublishes.front().getQos(), 0);
-            QCOMPARE(testContextReceiver2.receivedPublishes.front().getQos(), 1);
-            QCOMPARE(testContextReceiver3.receivedPublishes.front().getQos(), 2);
-            QCOMPARE(testContextReceiver4.receivedPublishes.front().getQos(), 1);
-            QCOMPARE(testContextReceiver5.receivedPublishes.front().getQos(), 0);
-            QCOMPARE(testContextReceiverMqtt3.receivedPublishes.front().getQos(), 0);
-            QCOMPARE(testContextReceiverMqtt5.receivedPublishes.front().getQos(), 0);
+            MYCASTCOMPARE(testContextReceiver1_ro->receivedPublishes.size(), 1);
+            MYCASTCOMPARE(testContextReceiver2_ro->receivedPublishes.size(), 1);
+            MYCASTCOMPARE(testContextReceiver3_ro->receivedPublishes.size(), 1);
+            MYCASTCOMPARE(testContextReceiver4_ro->receivedPublishes.size(), 1);
+            MYCASTCOMPARE(testContextReceiver5_ro->receivedPublishes.size(), 1);
+            MYCASTCOMPARE(testContextReceiverMqtt3_ro->receivedPublishes.size(), 1);
+            MYCASTCOMPARE(testContextReceiverMqtt5_ro->receivedPublishes.size(), 1);
 
-            QCOMPARE(testContextReceiver1.receivedPublishes.front().getPayloadCopy(), payload);
-            QCOMPARE(testContextReceiver2.receivedPublishes.front().getPayloadCopy(), payload);
-            QCOMPARE(testContextReceiver3.receivedPublishes.front().getPayloadCopy(), payload);
-            QCOMPARE(testContextReceiver4.receivedPublishes.front().getPayloadCopy(), payload);
-            QCOMPARE(testContextReceiver5.receivedPublishes.front().getPayloadCopy(), payload);
-            QCOMPARE(testContextReceiverMqtt3.receivedPublishes.front().getPayloadCopy(), payload);
-            QCOMPARE(testContextReceiverMqtt5.receivedPublishes.front().getPayloadCopy(), payload);
+            QCOMPARE(testContextReceiver1_ro->receivedPublishes.front().getQos(), 0);
+            QCOMPARE(testContextReceiver2_ro->receivedPublishes.front().getQos(), 1);
+            QCOMPARE(testContextReceiver3_ro->receivedPublishes.front().getQos(), 2);
+            QCOMPARE(testContextReceiver4_ro->receivedPublishes.front().getQos(), 1);
+            QCOMPARE(testContextReceiver5_ro->receivedPublishes.front().getQos(), 0);
+            QCOMPARE(testContextReceiverMqtt3_ro->receivedPublishes.front().getQos(), 0);
+            QCOMPARE(testContextReceiverMqtt5_ro->receivedPublishes.front().getQos(), 0);
 
-            QCOMPARE(testContextReceiver2.receivedPublishes.front().getPacketId(), 1);
-            QCOMPARE(testContextReceiver3.receivedPublishes.front().getPacketId(), 1);
-            QCOMPARE(testContextReceiver4.receivedPublishes.front().getPacketId(), 1);
+            QCOMPARE(testContextReceiver1_ro->receivedPublishes.front().getPayloadCopy(), payload);
+            QCOMPARE(testContextReceiver2_ro->receivedPublishes.front().getPayloadCopy(), payload);
+            QCOMPARE(testContextReceiver3_ro->receivedPublishes.front().getPayloadCopy(), payload);
+            QCOMPARE(testContextReceiver4_ro->receivedPublishes.front().getPayloadCopy(), payload);
+            QCOMPARE(testContextReceiver5_ro->receivedPublishes.front().getPayloadCopy(), payload);
+            QCOMPARE(testContextReceiverMqtt3_ro->receivedPublishes.front().getPayloadCopy(), payload);
+            QCOMPARE(testContextReceiverMqtt5_ro->receivedPublishes.front().getPayloadCopy(), payload);
+
+            QCOMPARE(testContextReceiver2_ro->receivedPublishes.front().getPacketId(), 1);
+            QCOMPARE(testContextReceiver3_ro->receivedPublishes.front().getPacketId(), 1);
+            QCOMPARE(testContextReceiver4_ro->receivedPublishes.front().getPacketId(), 1);
         }
     }
 }
@@ -1308,19 +1435,23 @@ void MainTests::testUnSubscribe()
 
     receiver.waitForMessageCount(3);
 
-    QVERIFY(std::any_of(receiver.receivedPublishes.begin(), receiver.receivedPublishes.end(), [](const MqttPacket &pack) {
-        return pack.getPayloadCopy() == "Bunch here" && pack.getTopic() == "Rebecca/Bunch";
-    }));
+    {
+        auto ro = receiver.receivedObjects.lock();
 
-    QVERIFY(std::any_of(receiver.receivedPublishes.begin(), receiver.receivedPublishes.end(), [](const MqttPacket &pack) {
-        return pack.getPayloadCopy() == "Anteater" && pack.getTopic() == "White/Josh";
-    }));
+        QVERIFY(std::any_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [](const MqttPacket &pack) {
+            return pack.getPayloadCopy() == "Bunch here" && pack.getTopic() == "Rebecca/Bunch";
+        }));
 
-    QVERIFY(std::any_of(receiver.receivedPublishes.begin(), receiver.receivedPublishes.end(), [](const MqttPacket &pack) {
-        return pack.getPayloadCopy() == "Human flip-flop" && pack.getTopic() == "Josh/Chan";
-    }));
+        QVERIFY(std::any_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [](const MqttPacket &pack) {
+            return pack.getPayloadCopy() == "Anteater" && pack.getTopic() == "White/Josh";
+        }));
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 3);
+        QVERIFY(std::any_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [](const MqttPacket &pack) {
+            return pack.getPayloadCopy() == "Human flip-flop" && pack.getTopic() == "Josh/Chan";
+        }));
+
+        MYCASTCOMPARE(ro->receivedPublishes.size(), 3);
+    }
 
     receiver.clearReceivedLists();
 
@@ -1332,15 +1463,31 @@ void MainTests::testUnSubscribe()
 
     receiver.waitForMessageCount(2);
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 2);
+    {
+        auto ro = receiver.receivedObjects.lock();
 
-    QVERIFY(std::any_of(receiver.receivedPublishes.begin(), receiver.receivedPublishes.end(), [](const MqttPacket &pack) {
-        return pack.getPayloadCopy() == "Bunch here" && pack.getTopic() == "Rebecca/Bunch";
-    }));
+        MYCASTCOMPARE(ro->receivedPublishes.size(), 2);
 
-    QVERIFY(std::any_of(receiver.receivedPublishes.begin(), receiver.receivedPublishes.end(), [](const MqttPacket &pack) {
-        return pack.getPayloadCopy() == "Anteater" && pack.getTopic() == "White/Josh";
-    }));
+        QVERIFY(std::any_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [](const MqttPacket &pack) {
+            return pack.getPayloadCopy() == "Bunch here" && pack.getTopic() == "Rebecca/Bunch";
+        }));
+
+        QVERIFY(std::any_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [](const MqttPacket &pack) {
+            return pack.getPayloadCopy() == "Anteater" && pack.getTopic() == "White/Josh";
+        }));
+    }
+}
+
+void MainTests::testUnsubscribeNonExistingWildcard()
+{
+    FlashMQTestClient sender;
+
+    sender.start();
+    sender.connectClient(ProtocolVersion::Mqtt311);
+
+    sender.unsubscribe("#");
+
+    FMQ_VERIFY(true); // I just wanted to test asserts in the code
 }
 
 /**
@@ -1352,13 +1499,17 @@ void MainTests::testBasicsWithFlashMQTestClient()
     client.start();
     client.connectClient(ProtocolVersion::Mqtt311);
 
-    MqttPacket &connAckPack = client.receivedPackets.front();
-    QVERIFY(connAckPack.packetType == PacketType::CONNACK);
+    {
+        auto ro = client.receivedObjects.lock();
+        MqttPacket &connAckPack = ro->receivedPackets.at(0);
+        QVERIFY(connAckPack.packetType == PacketType::CONNACK);
+    }
 
     {
         client.subscribe("a/b", 1);
+        auto ro = client.receivedObjects.lock();
 
-        MqttPacket &subAck = client.receivedPackets.front();
+        MqttPacket &subAck = ro->receivedPackets.at(0);
         SubAckData subAckData = subAck.parseSubAckData();
 
         QVERIFY(subAckData.subAckCodes.size() == 1);
@@ -1367,8 +1518,9 @@ void MainTests::testBasicsWithFlashMQTestClient()
 
     {
         client.subscribe("c/d", 2);
+        auto ro = client.receivedObjects.lock();
 
-        MqttPacket &subAck = client.receivedPackets.front();
+        MqttPacket &subAck = ro->receivedPackets.at(0);
         SubAckData subAckData = subAck.parseSubAckData();
 
         QVERIFY(subAckData.subAckCodes.size() == 1);
@@ -1385,7 +1537,8 @@ void MainTests::testBasicsWithFlashMQTestClient()
         publisher.publish("a/b", "wave", 2);
 
         client.waitForMessageCount(1);
-        MqttPacket &p = client.receivedPublishes.front();
+        auto ro = client.receivedObjects.lock();
+        MqttPacket &p = ro->receivedPublishes.at(0);
 
         QCOMPARE(p.getPublishData().topic, "a/b");
         QCOMPARE(p.getPayloadCopy(), "wave");
@@ -1400,9 +1553,11 @@ void MainTests::testBasicsWithFlashMQTestClient()
         publisher.publish("c/d", "asdfasdfasdf", 2);
 
         client.waitForMessageCount(1);
-        MqttPacket &p = client.receivedPublishes.back();
+        auto ro = client.receivedObjects.lock();
 
-        MYCASTCOMPARE(client.receivedPublishes.size(), 1);
+        MqttPacket &p = ro->receivedPublishes.back();
+
+        MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
 
         QCOMPARE(p.getPublishData().topic, "c/d");
         QCOMPARE(p.getPayloadCopy(), "asdfasdfasdf");
@@ -1429,15 +1584,15 @@ void MainTests::testDontRemoveSessionGivenToNewClientWithSameId()
 
     {
         Publish pub("just/a/path", "AAAAA", 0);
-        pub.constructPropertyBuilder();
-        pub.propertyBuilder->writeTopicAlias(1);
+        pub.topicAlias = 1;
         sender.publish(pub);
     }
 
     {
         receiver.waitForMessageCount(1);
+        auto ro = receiver.receivedObjects.lock();
 
-        const MqttPacket &pack1 = receiver.receivedPublishes.at(0);
+        const MqttPacket &pack1 = ro->receivedPublishes.at(0);
 
         QCOMPARE(pack1.getTopic(), "just/a/path");
         QCOMPARE(pack1.getPayloadCopy(), "AAAAA");
@@ -1452,8 +1607,7 @@ void MainTests::testDontRemoveSessionGivenToNewClientWithSameId()
 
     {
         Publish pub("just/a/path", "AAAAA", 0);
-        pub.constructPropertyBuilder();
-        pub.propertyBuilder->writeTopicAlias(1);
+        pub.topicAlias = 1;
         sender.publish(pub);
     }
 
@@ -1467,7 +1621,8 @@ void MainTests::testDontRemoveSessionGivenToNewClientWithSameId()
             QFAIL("The second subscriber did not get the message, so the subscription failed.");
         }
 
-        const MqttPacket &pack1 = receiver2.receivedPublishes.at(0);
+        auto ro = receiver2.receivedObjects.lock();
+        const MqttPacket &pack1 = ro->receivedPublishes.at(0);
 
         QCOMPARE(pack1.getTopic(), "just/a/path");
         QCOMPARE(pack1.getPayloadCopy(), "AAAAA");
@@ -1496,8 +1651,7 @@ void MainTests::testKeepSubscriptionOnKickingOutExistingClientWithCleanSessionFa
 
     {
         Publish pub("just/a/path", "AAAAA", 0);
-        pub.constructPropertyBuilder();
-        pub.propertyBuilder->writeTopicAlias(1);
+        pub.topicAlias = 1;
         sender.publish(pub);
     }
 
@@ -1511,7 +1665,8 @@ void MainTests::testKeepSubscriptionOnKickingOutExistingClientWithCleanSessionFa
             QFAIL("The second subscriber did not get the message, so the subscription failed.");
         }
 
-        const MqttPacket &pack1 = receiver2.receivedPublishes.at(0);
+        auto ro = receiver2.receivedObjects.lock();
+        const MqttPacket &pack1 = ro->receivedPublishes.at(0);
 
         QCOMPARE(pack1.getTopic(), "just/a/path");
         QCOMPARE(pack1.getPayloadCopy(), "AAAAA");
@@ -1542,8 +1697,7 @@ void MainTests::testPickUpSessionWithSubscriptionsAfterDisconnect()
 
     {
         Publish pub("just/a/path", "AAAAAB", 0);
-        pub.constructPropertyBuilder();
-        pub.propertyBuilder->writeTopicAlias(1);
+        pub.topicAlias = 1;
         sender.publish(pub);
     }
 
@@ -1557,7 +1711,8 @@ void MainTests::testPickUpSessionWithSubscriptionsAfterDisconnect()
             QFAIL("The second subscriber did not get the message, so the subscription failed.");
         }
 
-        const MqttPacket &pack1 = receiver2.receivedPublishes.at(0);
+        auto ro = receiver2.receivedObjects.lock();
+        const MqttPacket &pack1 = ro->receivedPublishes.at(0);
 
         QCOMPARE(pack1.getTopic(), "just/a/path");
         QCOMPARE(pack1.getPayloadCopy(), "AAAAAB");
@@ -1578,22 +1733,21 @@ void MainTests::testIncomingTopicAlias()
 
     {
         Publish pub("just/a/path", "AAAAA", 0);
-        pub.constructPropertyBuilder();
-        pub.propertyBuilder->writeTopicAlias(1);
+        pub.topicAlias = 1;
         sender.publish(pub);
     }
 
     {
         Publish pub2("", "BBBBB", 0);
-        pub2.constructPropertyBuilder();
-        pub2.propertyBuilder->writeTopicAlias(1);
+        pub2.topicAlias = 1;
         sender.publish(pub2);
     }
 
     receiver.waitForMessageCount(2);
+    auto ro = receiver.receivedObjects.lock();
 
-    const MqttPacket &pack1 = receiver.receivedPublishes.at(0);
-    const MqttPacket &pack2 = receiver.receivedPublishes.at(1);
+    const MqttPacket &pack1 = ro->receivedPublishes.at(0);
+    const MqttPacket &pack2 = ro->receivedPublishes.at(1);
 
     QCOMPARE(pack1.getTopic(), "just/a/path");
     QCOMPARE(pack1.getPayloadCopy(), "AAAAA");
@@ -1607,7 +1761,7 @@ void MainTests::testOutgoingTopicAlias()
     FlashMQTestClient receiver1;
     receiver1.start();
     receiver1.connectClient(ProtocolVersion::Mqtt5, true, 300, [](Connect &connect){
-        connect.propertyBuilder->writeMaxTopicAliases(10);
+        connect.maxIncomingTopicAliasValue = 10;
     });
     receiver1.subscribe("don't/be/a/laywer", 0);
 
@@ -1627,7 +1781,8 @@ void MainTests::testOutgoingTopicAlias()
     receiver2.waitForMessageCount(2);
 
     {
-        const MqttPacket &fullPacket = receiver1.receivedPublishes.at(0);
+        auto ro = receiver1.receivedObjects.lock();
+        const MqttPacket &fullPacket = ro->receivedPublishes.at(0);
         QCOMPARE(fullPacket.getTopic(), "don't/be/a/laywer");
         QCOMPARE(fullPacket.getPayloadCopy(), "ABCDEF");
         MYCASTCOMPARE(fullPacket.bites.size(), 31);
@@ -1636,7 +1791,8 @@ void MainTests::testOutgoingTopicAlias()
     }
 
     {
-        const MqttPacket &shorterPacket = receiver1.receivedPublishes.at(1);
+        auto ro = receiver1.receivedObjects.lock();
+        const MqttPacket &shorterPacket = ro->receivedPublishes.at(1);
         QCOMPARE(shorterPacket.getTopic(), "don't/be/a/laywer");
         QCOMPARE(shorterPacket.getPayloadCopy(), "ABCDEF");
         MYCASTCOMPARE(shorterPacket.bites.size(), 14);
@@ -1644,13 +1800,17 @@ void MainTests::testOutgoingTopicAlias()
         QVERIFY(!strContains(arrayContent, "don't/be/a/laywer"));
     }
 
-    MYCASTCOMPARE(receiver2.receivedPublishes.size(), 2);
+    {
+        auto ro = receiver2.receivedObjects.lock();
 
-    std::for_each(receiver2.receivedPublishes.begin(), receiver2.receivedPublishes.end(), [](MqttPacket &packet) {
-        QCOMPARE(packet.getTopic(), "don't/be/a/laywer");
-        QCOMPARE(packet.getPayloadCopy(), "ABCDEF");
-        MYCASTCOMPARE(packet.bites.size(), 28); // That's 3 less than the other one, because the alias id is not there.
-    });
+        MYCASTCOMPARE(ro->receivedPublishes.size(), 2);
+
+        std::for_each(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [](MqttPacket &packet) {
+            QCOMPARE(packet.getTopic(), "don't/be/a/laywer");
+            QCOMPARE(packet.getPayloadCopy(), "ABCDEF");
+            MYCASTCOMPARE(packet.bites.size(), 28); // That's 3 less than the other one, because the alias id is not there.
+        });
+    }
 }
 
 void MainTests::testOutgoingTopicAliasBeyondMax()
@@ -1658,7 +1818,7 @@ void MainTests::testOutgoingTopicAliasBeyondMax()
     FlashMQTestClient receiver1;
     receiver1.start();
     receiver1.connectClient(ProtocolVersion::Mqtt5, true, 300, [](Connect &connect){
-        connect.propertyBuilder->writeMaxTopicAliases(5);
+        connect.maxIncomingTopicAliasValue = 5;
     });
     receiver1.subscribe("+/bottles/of/beer/on/the/wall/take/one/down/pass/it/around", 0);
 
@@ -1674,12 +1834,15 @@ void MainTests::testOutgoingTopicAliasBeyondMax()
 
     receiver1.waitForMessageCount(7);
 
-    for (int i = 0; i < 7; i++)
     {
-        auto &packet = receiver1.receivedPublishes.at(i);
-        FMQ_COMPARE(packet.getTopic(), std::to_string(i) + "/bottles/of/beer/on/the/wall/take/one/down/pass/it/around");
-        size_t expected_size = i < 5 ? 72 : 69; // The ones with a topic alias in them are slightly bigger.
-        FMQ_COMPARE(packet.bites.size(), expected_size);
+        auto ro = receiver1.receivedObjects.lock();
+        for (int i = 0; i < 7; i++)
+        {
+            auto &packet = ro->receivedPublishes.at(i);
+            FMQ_COMPARE(packet.getTopic(), std::to_string(i) + "/bottles/of/beer/on/the/wall/take/one/down/pass/it/around");
+            size_t expected_size = i < 5 ? 72 : 69; // The ones with a topic alias in them are slightly bigger.
+            FMQ_COMPARE(packet.bites.size(), expected_size);
+        }
     }
 
     receiver1.clearReceivedLists();
@@ -1692,13 +1855,17 @@ void MainTests::testOutgoingTopicAliasBeyondMax()
 
     receiver1.waitForMessageCount(7);
 
-    // Now the first give should be smaller, and the last two normal (no topic alias property and the topic string included).
-    for (int i = 0; i < 7; i++)
     {
-        auto &packet = receiver1.receivedPublishes.at(i);
-        FMQ_COMPARE(packet.getTopic(), std::to_string(i) + "/bottles/of/beer/on/the/wall/take/one/down/pass/it/around");
-        size_t expected_size = i < 5 ? 14 : 69;
-        FMQ_COMPARE(packet.bites.size(), expected_size);
+        auto ro = receiver1.receivedObjects.lock();
+
+        // Now the first give should be smaller, and the last two normal (no topic alias property and the topic string included).
+        for (int i = 0; i < 7; i++)
+        {
+            auto &packet = ro->receivedPublishes.at(i);
+            FMQ_COMPARE(packet.getTopic(), std::to_string(i) + "/bottles/of/beer/on/the/wall/take/one/down/pass/it/around");
+            size_t expected_size = i < 5 ? 14 : 69;
+            FMQ_COMPARE(packet.bites.size(), expected_size);
+        }
     }
 
 }
@@ -1716,7 +1883,7 @@ void MainTests::testOutgoingTopicAliasStoredPublishes()
     FlashMQTestClient receiver1;
     receiver1.start();
     receiver1.connectClient(ProtocolVersion::Mqtt5, true, 300, [](Connect &connect){
-        connect.propertyBuilder->writeMaxTopicAliases(10);
+        connect.maxIncomingTopicAliasValue = 10;
     });
     receiver1.subscribe("last/dance/#", 0);
 
@@ -1728,8 +1895,12 @@ void MainTests::testOutgoingTopicAliasStoredPublishes()
     sender2.publish("last/dance/long/long", "normal payload", 0);
 
     receiver1.waitForMessageCount(1);
-    QCOMPARE(receiver1.receivedPublishes.front().getPayloadCopy(), "normal payload");
-    MYCASTCOMPARE(receiver1.receivedPublishes.front().bites.size(), 42);
+
+    {
+        auto ro = receiver1.receivedObjects.lock();
+        QCOMPARE(ro->receivedPublishes.front().getPayloadCopy(), "normal payload");
+        MYCASTCOMPARE(ro->receivedPublishes.front().bites.size(), 42);
+    }
 
     receiver1.clearReceivedLists();
 
@@ -1737,8 +1908,12 @@ void MainTests::testOutgoingTopicAliasStoredPublishes()
     sender.reset();
 
     receiver1.waitForMessageCount(1);
-    QCOMPARE(receiver1.receivedPublishes.front().getPayloadCopy(), "will payload");
-    QVERIFY(receiver1.receivedPublishes.front().bites.size() < 35);
+
+    {
+        auto ro = receiver1.receivedObjects.lock();
+        QCOMPARE(ro->receivedPublishes.front().getPayloadCopy(), "will payload");
+        QVERIFY(ro->receivedPublishes.front().bites.size() < 35);
+    }
 }
 
 void MainTests::testReceivingRetainedMessageWithQoS()
@@ -1772,11 +1947,13 @@ void MainTests::testReceivingRetainedMessageWithQoS()
 
             const uint8_t expQos = std::min<uint8_t>(sendQos, subscribeQos);
 
-            MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
-            MYCASTCOMPARE(receiver.receivedPublishes.front().getQos(), expQos);
-            MYCASTCOMPARE(receiver.receivedPublishes.front().getTopic(), "topic1/FOOBAR");
-            MYCASTCOMPARE(receiver.receivedPublishes.front().getPayloadCopy(), payload);
-            MYCASTCOMPARE(receiver.receivedPublishes.front().getRetain(), true);
+            auto ro = receiver.receivedObjects.lock();
+
+            MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+            MYCASTCOMPARE(ro->receivedPublishes.front().getQos(), expQos);
+            MYCASTCOMPARE(ro->receivedPublishes.front().getTopic(), "topic1/FOOBAR");
+            MYCASTCOMPARE(ro->receivedPublishes.front().getPayloadCopy(), payload);
+            MYCASTCOMPARE(ro->receivedPublishes.front().getRetain(), true);
         }
     }
 
@@ -1831,11 +2008,15 @@ void MainTests::testQosDowngradeOnOfflineClients()
 
                 const uint8_t expQos = std::min<uint8_t>(sendQos, subscribeQos);
 
-                MYCASTCOMPARE(receiver->receivedPublishes.size(), 10);
+                {
+                    auto ro = receiver->receivedObjects.lock();
 
-                QVERIFY(std::all_of(receiver->receivedPublishes.begin(), receiver->receivedPublishes.end(), [&](MqttPacket &pack) { return pack.getQos() == expQos;}));
-                QVERIFY(std::all_of(receiver->receivedPublishes.begin(), receiver->receivedPublishes.end(), [&](MqttPacket &pack) { return pack.getTopic() == "topic1/FOOBAR";}));
-                QVERIFY(std::all_of(receiver->receivedPublishes.begin(), receiver->receivedPublishes.end(), [&](MqttPacket &pack) { return pack.getPayloadCopy() == payload;}));
+                    MYCASTCOMPARE(ro->receivedPublishes.size(), 10);
+
+                    QVERIFY(std::all_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [&](MqttPacket &pack) { return pack.getQos() == expQos;}));
+                    QVERIFY(std::all_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [&](MqttPacket &pack) { return pack.getTopic() == "topic1/FOOBAR";}));
+                    QVERIFY(std::all_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [&](MqttPacket &pack) { return pack.getPayloadCopy() == payload;}));
+                }
 
                 receiver.reset();
 
@@ -1848,7 +2029,8 @@ void MainTests::testQosDowngradeOnOfflineClients()
 
                 usleep(100000);
 
-                QVERIFY(receiver->receivedPublishes.empty());
+                auto ro = receiver->receivedObjects.lock();
+                QVERIFY(ro->receivedPublishes.empty());
             }
         }
     }
@@ -1873,33 +2055,39 @@ void MainTests::testUserProperties()
     receiver3.subscribe("#", 1);
 
     Publish pub("I'm/going/to/leave/a/message", "boo", 1);
-    pub.constructPropertyBuilder();
-    pub.propertyBuilder->writeUserProperty("mykey", "myval");
-    pub.propertyBuilder->writeUserProperty("mykeyhaha", "myvalhaha");
+    pub.addUserProperty("mykey", "myval");
+    pub.addUserProperty("mykeyhaha", "myvalhaha");
     sender.publish(pub);
 
     receiver5.waitForMessageCount(1);
     receiver3.waitForMessageCount(1);
 
-    MqttPacket &pack5 = receiver5.receivedPublishes.front();
+    {
+        auto ro5 = receiver5.receivedObjects.lock();
 
-    const std::vector<std::pair<std::string, std::string>> *properties5 = pack5.getUserProperties();
+        MqttPacket &pack5 = ro5->receivedPublishes.front();
 
-    QVERIFY(properties5);
-    MYCASTCOMPARE(properties5->size(), 2);
+        const std::vector<std::pair<std::string, std::string>> *properties5 = pack5.getUserProperties();
 
-    const std::pair<std::string, std::string> &firstPair = properties5->operator[](0);
-    const std::pair<std::string, std::string> &secondPair = properties5->operator[](1);
+        QVERIFY(properties5);
+        MYCASTCOMPARE(properties5->size(), 2);
 
-    QCOMPARE(firstPair.first, "mykey");
-    QCOMPARE(firstPair.second, "myval");
+        const std::pair<std::string, std::string> &firstPair = properties5->operator[](0);
+        const std::pair<std::string, std::string> &secondPair = properties5->operator[](1);
 
-    QCOMPARE(secondPair.first, "mykeyhaha");
-    QCOMPARE(secondPair.second, "myvalhaha");
+        QCOMPARE(firstPair.first, "mykey");
+        QCOMPARE(firstPair.second, "myval");
 
-    MqttPacket &pack3 = receiver3.receivedPublishes.front();
-    const std::vector<std::pair<std::string, std::string>> *properties3 = pack3.getUserProperties();
-    QVERIFY(properties3 == nullptr);
+        QCOMPARE(secondPair.first, "mykeyhaha");
+        QCOMPARE(secondPair.second, "myvalhaha");
+    }
+
+    {
+        auto ro3 = receiver3.receivedObjects.lock();
+        MqttPacket &pack3 = ro3->receivedPublishes.front();
+        const std::vector<std::pair<std::string, std::string>> *properties3 = pack3.getUserProperties();
+        QVERIFY(properties3 == nullptr);
+    }
 }
 
 void MainTests::testMessageExpiry()
@@ -1922,7 +2110,6 @@ void MainTests::testMessageExpiry()
     sender.connectClient(ProtocolVersion::Mqtt5, true, 120);
 
     Publish publishMe("a/b/c/d/e", "smoke", 1);
-    publishMe.constructPropertyBuilder();
     publishMe.setExpireAfter(1);
     sender.publish(publishMe);
 
@@ -1930,9 +2117,12 @@ void MainTests::testMessageExpiry()
 
     receiver->waitForMessageCount(1);
 
-    QVERIFY(receiver->receivedPublishes.size() == 1);
-    QCOMPARE(receiver->receivedPublishes.front().getTopic(), "a/b/c/d/e");
-    QCOMPARE(receiver->receivedPublishes.front().getPayloadCopy(), "smoke");
+    {
+        auto ro = receiver->receivedObjects.lock();
+        QVERIFY(ro->receivedPublishes.size() == 1);
+        QCOMPARE(ro->receivedPublishes.front().getTopic(), "a/b/c/d/e");
+        QCOMPARE(ro->receivedPublishes.front().getPayloadCopy(), "smoke");
+    }
 
     // Then we test delivering it to an offline client and see if we get it if we are fast enough.
 
@@ -1943,9 +2133,12 @@ void MainTests::testMessageExpiry()
     makeReceiver();
     receiver->waitForMessageCount(1);
 
-    MYCASTCOMPARE(receiver->receivedPublishes.size(), 1);
-    QCOMPARE(receiver->receivedPublishes.front().getTopic(), "a/b/c/d/e");
-    QCOMPARE(receiver->receivedPublishes.front().getPayloadCopy(), "smoke");
+    {
+        auto ro = receiver->receivedObjects.lock();
+        MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+        QCOMPARE(ro->receivedPublishes.front().getTopic(), "a/b/c/d/e");
+        QCOMPARE(ro->receivedPublishes.front().getPayloadCopy(), "smoke");
+    }
 
     // Then we test delivering it to an offline client that comes back too late.
 
@@ -1956,7 +2149,8 @@ void MainTests::testMessageExpiry()
     makeReceiver();
     usleep(100000);
     receiver->waitForMessageCount(0);
-    QVERIFY(receiver->receivedPublishes.empty());
+    auto ro = receiver->receivedObjects.lock();
+    QVERIFY(ro->receivedPublishes.empty());
 
 }
 
@@ -2016,13 +2210,18 @@ void MainTests::testExpiredQueuedMessages()
         }
         catch (std::exception &ex)
         {
-            MYCASTCOMPARE(receiver->receivedPublishes.size(), 32);
+            auto ro = receiver->receivedObjects.lock();
+            MYCASTCOMPARE(ro->receivedPublishes.size(), 32);
         }
 
-        MYCASTCOMPARE(receiver->receivedPublishes.size(), 32);
-        QVERIFY(std::any_of(receiver->receivedPublishes.begin(), receiver->receivedPublishes.end(), [](MqttPacket &p) {
-            return p.getTopic() == "this/one/expires";
-        }));
+        {
+            auto ro = receiver->receivedObjects.lock();
+
+            MYCASTCOMPARE(ro->receivedPublishes.size(), 32);
+            QVERIFY(std::any_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [](MqttPacket &p) {
+                return p.getTopic() == "this/one/expires";
+            }));
+        }
 
         receiver.reset();
 
@@ -2051,11 +2250,14 @@ void MainTests::testExpiredQueuedMessages()
         }
         catch (std::exception &ex)
         {
-            MYCASTCOMPARE(receiver->receivedPublishes.size(), 32);
+            auto ro = receiver->receivedObjects.lock();
+            MYCASTCOMPARE(ro->receivedPublishes.size(), 32);
         }
 
-        MYCASTCOMPARE(receiver->receivedPublishes.size(), 32);
-        QVERIFY(std::none_of(receiver->receivedPublishes.begin(), receiver->receivedPublishes.end(), [](MqttPacket &p) {
+        auto ro = receiver->receivedObjects.lock();
+
+        MYCASTCOMPARE(ro->receivedPublishes.size(), 32);
+        QVERIFY(std::none_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [](MqttPacket &p) {
             return p.getTopic() == "this/one/expires";
         }));
 
@@ -2063,12 +2265,12 @@ void MainTests::testExpiredQueuedMessages()
 
         for (int i = 0; i < 20; i++)
         {
-            QCOMPARE(receiver->receivedPublishes[pi++].getTopic(), formatString("late/topic/%d", i));
+            QCOMPARE(ro->receivedPublishes[pi++].getTopic(), formatString("late/topic/%d", i));
         }
 
         for (int i = 0; i < 12; i++)
         {
-            QCOMPARE(receiver->receivedPublishes[pi++].getTopic(), formatString("topic/%d", i));
+            QCOMPARE(ro->receivedPublishes[pi++].getTopic(), formatString("topic/%d", i));
         }
 
         MYCASTCOMPARE(pi, 32);
@@ -2087,7 +2289,7 @@ void MainTests::testQoSPublishQueue()
 
     {
         Publish p1("one", "onepayload", 1);
-        q.queuePublish(std::move(p1), id++);
+        q.queuePublish(std::move(p1), id++, std::optional<std::string>());
 
         qp = q.popNext();
         QVERIFY(qp);
@@ -2100,8 +2302,8 @@ void MainTests::testQoSPublishQueue()
     {
         Publish p1("two", "asdf", 1);
         Publish p2("three", "wer", 1);
-        q.queuePublish(std::move(p1), id++);
-        q.queuePublish(std::move(p2), id++);
+        q.queuePublish(std::move(p1), id++, std::optional<std::string>());
+        q.queuePublish(std::move(p2), id++, std::optional<std::string>());
 
         qp = q.popNext();
         QCOMPARE(qp->getPublish().topic, "two");
@@ -2115,9 +2317,9 @@ void MainTests::testQoSPublishQueue()
         Publish p1("four", "asdf", 1);
         Publish p2("five", "wer", 1);
         Publish p3("six", "wer", 1);
-        q.queuePublish(std::move(p1), id++);
-        q.queuePublish(std::move(p2), id++);
-        q.queuePublish(std::move(p3), id++);
+        q.queuePublish(std::move(p1), id++, std::optional<std::string>());
+        q.queuePublish(std::move(p2), id++, std::optional<std::string>());
+        q.queuePublish(std::move(p3), id++, std::optional<std::string>());
 
         qp = q.popNext();
         QCOMPARE(qp->getPublish().topic, "four");
@@ -2136,15 +2338,15 @@ void MainTests::testQoSPublishQueue()
         Publish p1("seven", "asdf", 1);
         Publish p2("eight", "wer", 1);
         Publish p3("nine", "wer", 1);
-        q.queuePublish(std::move(p1), id++);
+        q.queuePublish(std::move(p1), id++, std::optional<std::string>());
         idToRemove = id;
-        q.queuePublish(std::move(p2), id++);
-        q.queuePublish(std::move(p3), id++);
+        q.queuePublish(std::move(p2), id++, std::optional<std::string>());
+        q.queuePublish(std::move(p3), id++, std::optional<std::string>());
 
         q.erase(idToRemove);
 
         Publish p4("tool2eW7", "wer", 1);
-        q.queuePublish(std::move(p4), id++);
+        q.queuePublish(std::move(p4), id++, std::optional<std::string>());
 
         qp = q.popNext();
         QCOMPARE(qp->getPublish().topic, "seven");
@@ -2164,14 +2366,14 @@ void MainTests::testQoSPublishQueue()
         Publish p2("eleven", "wer", 1);
         Publish p3("twelve", "wer", 1);
         idToRemove = id;
-        q.queuePublish(std::move(p1), id++);
-        q.queuePublish(std::move(p2), id++);
-        q.queuePublish(std::move(p3), id++);
+        q.queuePublish(std::move(p1), id++, std::optional<std::string>());
+        q.queuePublish(std::move(p2), id++, std::optional<std::string>());
+        q.queuePublish(std::move(p3), id++, std::optional<std::string>());
 
         q.erase(idToRemove);
 
         Publish p4("iew2Bie1", "wer", 1);
-        q.queuePublish(std::move(p4), id++);
+        q.queuePublish(std::move(p4), id++, std::optional<std::string>());
 
         qp = q.popNext();
         QCOMPARE(qp->getPublish().topic, "eleven");
@@ -2190,15 +2392,15 @@ void MainTests::testQoSPublishQueue()
         Publish p1("13", "asdf", 1);
         Publish p2("14", "wer", 1);
         Publish p3("15", "wer", 1);
-        q.queuePublish(std::move(p1), id++);
-        q.queuePublish(std::move(p2), id++);
+        q.queuePublish(std::move(p1), id++, std::optional<std::string>());
+        q.queuePublish(std::move(p2), id++, std::optional<std::string>());
         idToRemove = id;
-        q.queuePublish(std::move(p3), id++);
+        q.queuePublish(std::move(p3), id++, std::optional<std::string>());
 
         q.erase(idToRemove);
 
         Publish p4("16", "wer", 1);
-        q.queuePublish(std::move(p4), id++);
+        q.queuePublish(std::move(p4), id++, std::optional<std::string>());
 
         qp = q.popNext();
         QCOMPARE(qp->getPublish().topic, "13");
@@ -2250,7 +2452,8 @@ void MainTests::testMosquittoPasswordFile()
             connect.password = "one";
         });
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
     }
@@ -2263,7 +2466,8 @@ void MainTests::testMosquittoPasswordFile()
             connect.password = "two";
         });
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
     }
@@ -2276,7 +2480,8 @@ void MainTests::testMosquittoPasswordFile()
             connect.password = "wrongpasswordforexistinguser";
         });
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
     }
@@ -2289,7 +2494,8 @@ void MainTests::testMosquittoPasswordFile()
             connect.password = "nonexistinguser";
         });
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
     }
@@ -2334,7 +2540,8 @@ listen {
                 connect.password = "one";
             }, port);
 
-            auto ack = client.receivedPackets.front();
+            auto ro = client.receivedObjects.lock();
+            auto ack = ro->receivedPackets.front();
             ConnAckData ackData = ack.parseConnAckData();
             QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
         }
@@ -2347,7 +2554,8 @@ listen {
                     connect.password = "wrong";
                 }, port);
 
-            auto ack = client.receivedPackets.front();
+            auto ro = client.receivedObjects.lock();
+            auto ack = ro->receivedPackets.front();
             ConnAckData ackData = ack.parseConnAckData();
             QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
         }
@@ -2358,7 +2566,8 @@ listen {
         client.start();
         client.connectClient(ProtocolVersion::Mqtt5, 2883);
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
     }
@@ -2368,7 +2577,8 @@ listen {
         client.start();
         client.connectClient(ProtocolVersion::Mqtt5, 2884);
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
     }
@@ -2381,7 +2591,8 @@ listen {
                 connect.password = "asdf";
             }, 2883); // allow_anonymous true override
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
     }
@@ -2394,7 +2605,8 @@ listen {
                 connect.password = "asdf";
             }, 2884); // allow_anonymous false global setting.
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
     }
@@ -2408,7 +2620,8 @@ listen {
                 connect.password = "";
             }, 2883); // allow_anonymous true global setting.
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
     }
@@ -2454,7 +2667,8 @@ listen {
                     connect.password = "one";
                 }, port);
 
-            auto ack = client.receivedPackets.front();
+            auto ro = client.receivedObjects.lock();
+            auto ack = ro->receivedPackets.front();
             ConnAckData ackData = ack.parseConnAckData();
             QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
         }
@@ -2467,7 +2681,8 @@ listen {
                     connect.password = "wrong";
                 }, port);
 
-            auto ack = client.receivedPackets.front();
+            auto ro = client.receivedObjects.lock();
+            auto ack = ro->receivedPackets.front();
             ConnAckData ackData = ack.parseConnAckData();
             QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
         }
@@ -2478,7 +2693,8 @@ listen {
         client.start();
         client.connectClient(ProtocolVersion::Mqtt5, 2883);
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
     }
@@ -2488,7 +2704,8 @@ listen {
         client.start();
         client.connectClient(ProtocolVersion::Mqtt5, 2884);
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
     }
@@ -2502,7 +2719,8 @@ listen {
                 connect.password = "wrong";
             }, 2884);
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
     }
@@ -2515,7 +2733,8 @@ listen {
                 connect.password = "asdf";
             }, 2883); // allow_anonymous false override
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
     }
@@ -2528,7 +2747,8 @@ listen {
                 connect.password = "asdf";
             }, 2884); // allow_anonymous true global setting.
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
     }
@@ -2573,7 +2793,8 @@ listen {
                     connect.password = "one";
                 }, port);
 
-            auto ack = client.receivedPackets.front();
+            auto ro = client.receivedObjects.lock();
+            auto ack = ro->receivedPackets.front();
             ConnAckData ackData = ack.parseConnAckData();
             QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
         }
@@ -2586,7 +2807,8 @@ listen {
                     connect.password = "wrong";
                 }, port);
 
-            auto ack = client.receivedPackets.front();
+            auto ro = client.receivedObjects.lock();
+            auto ack = ro->receivedPackets.front();
             ConnAckData ackData = ack.parseConnAckData();
             QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
         }
@@ -2597,7 +2819,8 @@ listen {
         client.start();
         client.connectClient(ProtocolVersion::Mqtt5, 2883);
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
     }
@@ -2607,7 +2830,8 @@ listen {
         client.start();
         client.connectClient(ProtocolVersion::Mqtt5, 2884);
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
     }
@@ -2650,7 +2874,8 @@ listen {
                     connect.password = "one";
                 }, port);
 
-            auto ack = client.receivedPackets.front();
+            auto ro = client.receivedObjects.lock();
+            auto ack = ro->receivedPackets.front();
             ConnAckData ackData = ack.parseConnAckData();
             QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
         }
@@ -2663,7 +2888,8 @@ listen {
                     connect.password = "wrong";
                 }, port);
 
-            auto ack = client.receivedPackets.front();
+            auto ro = client.receivedObjects.lock();
+            auto ack = ro->receivedPackets.front();
             ConnAckData ackData = ack.parseConnAckData();
             QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
         }
@@ -2674,7 +2900,8 @@ listen {
         client.start();
         client.connectClient(ProtocolVersion::Mqtt5, 2883);
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
     }
@@ -2684,7 +2911,8 @@ listen {
         client.start();
         client.connectClient(ProtocolVersion::Mqtt5, 2884);
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::Success);
     }
@@ -2694,7 +2922,8 @@ listen {
         client.start();
         client.connectClient(ProtocolVersion::Mqtt5, 2885); // allow_anonymous false
 
-        auto ack = client.receivedPackets.front();
+        auto ro = client.receivedObjects.lock();
+        auto ack = ro->receivedPackets.front();
         ConnAckData ackData = ack.parseConnAckData();
         QCOMPARE(ackData.reasonCode, ReasonCodes::NotAuthorized);
     }
@@ -2790,7 +3019,8 @@ void MainTests::testPublishToItself()
         QVERIFY2(false, ex.what());
     }
 
-    MYCASTCOMPARE(client.receivedPublishes.size(), 1);
+    auto ro = client.receivedObjects.lock();
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
 }
 
 void MainTests::testNoLocalPublishToItself()
@@ -2812,7 +3042,8 @@ void MainTests::testNoLocalPublishToItself()
 
     usleep(1000000);
 
-    MYCASTCOMPARE(client.receivedPublishes.size(), 0);
+    auto ro = client.receivedObjects.lock();
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 0);
 }
 
 void MainTests::testTopicMatchingInSubscriptionTreeHelper(const std::string &subscribe_topic, const std::string &publish_topic, int match_count)
@@ -2830,15 +3061,14 @@ void MainTests::testTopicMatchingInSubscriptionTreeHelper(const std::string &sub
 
     std::shared_ptr<ThreadData> td;
     const Settings *settings = ThreadGlobals::getSettings();
-    std::shared_ptr<Client> client = std::make_shared<Client>(0, td, nullptr, false, false, nullptr, *settings, false);
-    client->setClientProperties(ProtocolVersion::Mqtt5, "mytestclient", "myusername", true, 60);
+    std::shared_ptr<Client> client = std::make_shared<Client>(ClientType::Normal, 0, td, FmqSsl(), ConnectionProtocol::Mqtt, false, nullptr, *settings, false);
+    client->setClientProperties(ProtocolVersion::Mqtt5, "mytestclient", {}, "myusername", true, 60);
     store.registerClientAndKickExistingOne(client);
 
-    store.addSubscription(client, subscribe_subtopics, 0, false, false);
+    store.addSubscription(client->getSession(), subscribe_subtopics, 0, false, false, "", 0);
 
-    SubscriptionNode *root = &store.root;
-    std::forward_list<ReceivingSubscriber> receivers;
-    store.publishRecursively(publish_subtopics.begin(), publish_subtopics.end(), root, receivers, 0, "fakeclientid");
+    std::vector<ReceivingSubscriber> receivers;
+    store.publishRecursively(publish_subtopics.begin(), publish_subtopics.end(), store.root.get(), receivers, "fakeclientid", {});
 
     QVERIFY2(std::distance(receivers.begin(), receivers.end()) == match_count, publish_topic.c_str());
 }
@@ -2915,7 +3145,108 @@ void MainTests::forkingTestForkingTestServer()
     sender.publish("bla", "payload", 0);
 
     receiver.waitForMessageCount(1);
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
+    auto ro = receiver.receivedObjects.lock();
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
 }
 
+/**
+ * There was a regression in 1.17.2 that caused publish packets to be sent before connacks. This tests for that.
+ */
+void MainTests::testPacketOrderOnSessionPickup()
+{
+    // First start with clean_start to reset the session.
+    std::unique_ptr<FlashMQTestClient> receiver = std::make_unique<FlashMQTestClient>();
+    receiver->start();
+    receiver->connectClient(ProtocolVersion::Mqtt5, true, 600, [](Connect &connect) {
+        connect.clientid = "TheReceiver";
+    });
+    receiver->subscribe("subscribe/path", 2);
+    receiver->disconnect(ReasonCodes::Success);
+    receiver.reset();
 
+    const std::string payload = "We are testing";
+
+    FlashMQTestClient sender;
+    sender.start();
+    sender.connectClient(ProtocolVersion::Mqtt311);
+
+    Publish p1("subscribe/path", payload, 2);
+    sender.publish(p1);
+
+    // Now we connect again, and we should now pick up the existing session.
+    receiver = std::make_unique<FlashMQTestClient>();
+    receiver->start();
+    receiver->connectClient(ProtocolVersion::Mqtt5, false, 600, [](Connect &connect) {
+        connect.clientid = "TheReceiver";
+    });
+
+    receiver->waitForPacketCount(3);
+    auto ro = receiver->receivedObjects.lock();
+
+    FMQ_COMPARE(ro->receivedPackets.at(0).packetType, PacketType::CONNACK);
+    FMQ_COMPARE(ro->receivedPackets.at(1).packetType, PacketType::PUBLISH);
+    FMQ_COMPARE(ro->receivedPackets.at(2).packetType, PacketType::PUBREL);
+}
+
+void MainTests::testSessionTakeoverOtherUsername()
+{
+    for (ProtocolVersion p : {ProtocolVersion::Mqtt311, ProtocolVersion::Mqtt5})
+    {
+        FlashMQTestClient client1;
+        client1.start();
+        client1.connectClient(p, true, 600, [](Connect &connect) {
+            connect.clientid = "TheReceiver";
+            connect.username = "mark";
+        });
+
+        {
+            auto ro1 = client1.receivedObjects.lock();
+            auto &pack = ro1->receivedPackets.at(0);
+            FMQ_COMPARE(pack.packetType, PacketType::CONNACK);
+            ConnAckData ackData = pack.parseConnAckData();
+            FMQ_COMPARE(ackData.reasonCode, ReasonCodes::Success);
+        }
+
+        FlashMQTestClient client2;
+        client2.start();
+        client2.connectClient(p, true, 600, [](Connect &connect) {
+            connect.clientid = "TheReceiver";
+            connect.username = "marktwain";
+        });
+
+        {
+            auto ro2 = client2.receivedObjects.lock();
+            auto &pack = ro2->receivedPackets.at(0);
+            FMQ_COMPARE(pack.packetType, PacketType::CONNACK);
+            ConnAckData ackData = pack.parseConnAckData();
+            int expectedCode = p == ProtocolVersion::Mqtt5 ? static_cast<int>(ReasonCodes::NotAuthorized) : static_cast<int>(ConnAckReturnCodes::NotAuthorized);
+            FMQ_COMPARE(static_cast<int>(ackData.reasonCode), expectedCode);
+        }
+    }
+}
+
+void MainTests::testCorrelationData()
+{
+    FlashMQTestClient client1;
+    client1.start();
+    client1.connectClient(ProtocolVersion::Mqtt5);
+    client1.subscribe("several/sub/topics", 1);
+
+    {
+        FlashMQTestClient sender;
+        sender.start();
+        sender.connectClient(ProtocolVersion::Mqtt5);
+
+        Publish pub("several/sub/topics", "payload", 1);
+        pub.correlationData = "INsI8czE8y3IZBxY";
+        sender.publish(pub);
+    }
+
+    client1.waitForMessageCount(1);
+    auto ro = client1.receivedObjects.lock();
+
+    auto &pack = ro->receivedPublishes.at(0);
+    FMQ_COMPARE(pack.publishData.correlationData, "INsI8czE8y3IZBxY");
+    FMQ_COMPARE(pack.getTopic(), "several/sub/topics");
+    FMQ_COMPARE(pack.getPayloadView(), "payload");
+}

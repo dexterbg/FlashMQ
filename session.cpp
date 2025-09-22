@@ -13,61 +13,44 @@ See LICENSE for license details.
 #include "session.h"
 #include "client.h"
 #include "threadglobals.h"
-#include "threadglobals.h"
+#include "threaddata.h"
 #include "exceptions.h"
 #include "plugin.h"
 #include "settings.h"
 
-Session::Session()
-{
-    const Settings &settings = *ThreadGlobals::getSettings();
+Session::Session(const std::string &clientid, const std::string &username, const std::optional<std::string> &fmq_client_group_id) :
+    client_id(clientid),
+    username(username),
+    fmq_client_group_id(fmq_client_group_id),
 
     // Sessions also get defaults from the handleConnect() method, but when you create sessions elsewhere, we do need some sensible defaults.
-    this->flowControlQuota = settings.maxQosMsgPendingPerClient;
-    this->sessionExpiryInterval = settings.expireSessionsAfterSeconds;
+    qos(ThreadGlobals::getSettings()->maxQosMsgPendingPerClient)
+{
+    this->sessionExpiryInterval = ThreadGlobals::getSettings()->expireSessionsAfterSeconds;
 }
 
-void Session::increaseFlowControlQuota()
+void Session::QoSData::increaseFlowControlQuota()
 {
     flowControlQuota++;
-    this->flowControlQuota = std::min<int>(flowControlQuota, flowControlCealing);
+    flowControlQuota = std::min<int>(flowControlQuota, flowControlCealing);
 }
 
-void Session::increaseFlowControlQuota(int n)
+void Session::QoSData::increaseFlowControlQuota(int n)
 {
     flowControlQuota += n;
-    this->flowControlQuota = std::min<int>(flowControlQuota, flowControlCealing);
+    flowControlQuota = std::min<int>(flowControlQuota, flowControlCealing);
 }
 
-void Session::clearExpiredMessagesFromQueue()
+void Session::QoSData::clearExpiredMessagesFromQueue()
 {
-    if (this->lastExpiredMessagesAt + std::chrono::seconds(1) > std::chrono::steady_clock::now())
+    const auto now = std::chrono::steady_clock::now();
+    if (lastExpiredMessagesAt + std::chrono::seconds(1) > now)
         return;
 
-    const int n = this->qosPacketQueue.clearExpiredMessages();
+    lastExpiredMessagesAt = now;
+
+    const int n = qosPacketQueue.clearExpiredMessages();
     increaseFlowControlQuota(n);
-}
-
-bool Session::requiresQoSQueueing() const
-{
-    const std::shared_ptr<Client> client = makeSharedClient();
-
-    if (!client)
-        return true;
-
-    /*
-     * MQTT 3.1: "Brokers, however, should retry any unacknowledged message."
-     * MQTT 3.1.1: "This [reconnecting] is the only circumstance where a Client or Server is REQUIRED to redeliver messages."
-     *
-     * I disabled it, because MQTT 3.1 retransmission has not been implemented on purpose, because it's a legacy idea that
-     * doesn't work well in practice.
-     */
-    /*
-    if (client->getProtocolVersion() < ProtocolVersion::Mqtt311)
-        return true;
-    */
-
-    return !destroyOnDisconnect;
 }
 
 /**
@@ -76,7 +59,7 @@ bool Session::requiresQoSQueueing() const
  *
  * You should also check that flowControl is higher than 0 before you use this.
  */
-uint16_t Session::getNextPacketId()
+uint16_t Session::QoSData::getNextPacketId()
 {
     nextPacketId++;
     nextPacketId = std::max<uint16_t>(nextPacketId, 1);
@@ -98,18 +81,31 @@ Session::~Session()
  * typically, this method is called from other client's threads to perform writes, so you have to check validity after
  * obtaining the shared pointer.
  */
-std::shared_ptr<Client> Session::makeSharedClient() const
+std::shared_ptr<Client> Session::makeSharedClient()
 {
     return client.lock();
 }
 
-void Session::assignActiveConnection(std::shared_ptr<Client> &client)
+void Session::assignActiveConnection(const std::shared_ptr<Client> &client)
 {
     this->client = client;
-    this->client_id = client->getClientId();
-    this->username = client->getUsername();
     this->willPublish = client->getWill();
     this->removalQueued = false;
+}
+
+void Session::assignActiveConnection(const std::shared_ptr<Session> &thisSession, const std::shared_ptr<Client> &client,
+                                     uint16_t clientReceiveMax, uint32_t sessionExpiryInterval, bool clean_start)
+{
+    assert(this == thisSession.get());
+
+    std::lock_guard<std::mutex> locker(this->clientSwitchMutex);
+
+    if (username != client->getUsername())
+        throw ProtocolError("Cannot take over session with different username", ReasonCodes::NotAuthorized);
+
+    thisSession->assignActiveConnection(client);
+    client->assignSession(thisSession);
+    thisSession->setSessionProperties(clientReceiveMax, sessionExpiryInterval, clean_start, client->getProtocolVersion());
 }
 
 /**
@@ -120,71 +116,98 @@ void Session::assignActiveConnection(std::shared_ptr<Client> &client)
  * @param retain. Keep MQTT-3.3.1-9 in mind: existing subscribers don't get retain=1 on packets.
  * @param count. Reference value is updated. It's for statistics.
  */
-PacketDropReason Session::writePacket(PublishCopyFactory &copyFactory, const uint8_t max_qos, bool retainAsPublished)
+PacketDropReason Session::writePacket(PublishCopyFactory &copyFactory, const uint8_t max_qos, bool retainAsPublished, const uint32_t subscriptionIdentifier)
 {
+    /*
+     * We want to do as little as possible before the ACL check, because it's code that's called
+     * exponentially for subscribers that don't have access to topics, like wildcard subscribers.
+     */
+
     assert(max_qos <= 2);
 
-    const std::shared_ptr<Client> c = makeSharedClient();
-
     const uint8_t effectiveQos = copyFactory.getEffectiveQos(max_qos);
-    retainAsPublished = retainAsPublished || bridge;
+    retainAsPublished = retainAsPublished || clientType == ClientType::Mqtt3DefactoBridge;
     bool effectiveRetain = copyFactory.getEffectiveRetain(retainAsPublished);
 
-    if (c && !c->isRetainedAvailable())
-        effectiveRetain = false;
-
-    const Settings *settings = ThreadGlobals::getSettings();
-
-    Authentication *_auth = ThreadGlobals::getAuth();
-    assert(_auth);
-    Authentication &auth = *_auth;
-
-    const AuthResult aclResult = auth.aclCheck(client_id, username, copyFactory.getTopic(), copyFactory.getSubtopics(), copyFactory.getPayload(), AclAccess::read,
-                                               effectiveQos, effectiveRetain, copyFactory.getUserProperties());
+    const AuthResult aclResult = ThreadGlobals::getThreadData()->authentication.aclCheck(
+        client_id, username, copyFactory.getTopic(), copyFactory.getSubtopics(), "", copyFactory.getPayload(), AclAccess::read,
+        effectiveQos, effectiveRetain, copyFactory.getCorrelationData(), copyFactory.getResponseTopic(), copyFactory.getUserProperties());
 
     if (aclResult != AuthResult::success)
     {
         return PacketDropReason::AuthDenied;
     }
 
-    if (effectiveQos == 0)
-    {
-        if (c)
-            return c->writeMqttPacketAndBlameThisClient(copyFactory, effectiveQos, 0, effectiveRetain);
-        return PacketDropReason::ClientOffline;
-    }
+    const std::shared_ptr<Client> c = makeSharedClient();
 
-    std::unique_lock<std::mutex> locker(qosQueueMutex);
+    std::optional<std::string> topic_override;
 
-    // We don't clear expired messages for online clients. It would slow down the 'happy flow' and those packets are already in the output
-    // buffer, so we can't clear them anyway.
-    if (!c)
     {
-        clearExpiredMessagesFromQueue();
-    }
-
-    if (this->flowControlQuota <= 0 || (qosPacketQueue.getByteSize() >= settings->maxQosBytesPendingPerClient && qosPacketQueue.size() > 0))
-    {
-        if (QoSLogPrintedAtId != nextPacketId)
+        // The size check is to prevent making "local/haha/" into "" when the local_prefix is "local/haha/"
+        if (local_prefix && startsWith(copyFactory.getTopic(), *local_prefix) && copyFactory.getTopic().size() > local_prefix->size())
         {
-            logger->logf(LOG_WARNING, "Dropping QoS message(s) for client '%s', because it hasn't seen enough PUBACK/PUBCOMP/PUBRECs to release places "
-                                      "or it exceeded the queue size. You could increase 'max_qos_msg_pending_per_client' "
-                                      "or 'max_qos_bytes_pending_per_client' (but this is also subject the client's 'receive max').", client_id.c_str());
-            QoSLogPrintedAtId = nextPacketId;
+            topic_override = copyFactory.getTopic();
+            topic_override->erase(0, local_prefix->length());
         }
-        return PacketDropReason::QoSTODOSomethingSomething;
+
+        if (remote_prefix)
+        {
+            const std::string &to_append = topic_override.value_or(copyFactory.getTopic());
+            topic_override = *remote_prefix + to_append;
+        }
     }
 
-    const uint16_t pack_id = getNextPacketId();
+    uint16_t pack_id = 0;
 
-    if (requiresQoSQueueing())
-        qosPacketQueue.queuePublish(copyFactory, pack_id, effectiveQos, effectiveRetain);
+    if (__builtin_expect(effectiveQos > 0, 0))
+    {
+        const Settings *settings = ThreadGlobals::getSettings();
+        MutexLocked<QoSData> qos_locked = qos.lock();
+
+        // We don't clear expired messages for online clients. It would slow down the 'happy flow' and those packets are already in the output
+        // buffer, so we can't clear them anyway.
+        if (!c)
+        {
+            qos_locked->clearExpiredMessagesFromQueue();
+        }
+
+        if (qos_locked->flowControlQuota <= 0 || (qos_locked->qosPacketQueue.getByteSize() >= settings->maxQosBytesPendingPerClient && qos_locked->qosPacketQueue.size() > 0))
+        {
+            if (qos_locked->QoSLogPrintedAtId != qos_locked->nextPacketId)
+            {
+                if (c)
+                {
+                    logger->log(LOG_WARNING) <<
+                        "Dropping QoS message(s) for on-line client '" << client_id << "', because it hasn't seen "
+                        "enough PUBACK/PUBCOMP/PUBRECs to release places "
+                        "or it exceeded the queue size. You could increase 'max_qos_msg_pending_per_client' "
+                        "or 'max_qos_bytes_pending_per_client' (but this is also subject the client's 'receive max').";
+                }
+                else
+                {
+                    logger->log(LOG_WARNING) <<
+                        "Dropping QoS message(s) for off-line client '" << client_id << "', because the limit has been reached. "
+                        "You can increase 'max_qos_msg_pending_per_client' and/or 'max_qos_bytes_pending_per_client' to buffer more.";
+                }
+                qos_locked->QoSLogPrintedAtId = qos_locked->nextPacketId;
+            }
+            return PacketDropReason::QoSTODOSomethingSomething;
+        }
+
+        pack_id = qos_locked->getNextPacketId();
+
+        if (!destroyOnDisconnect)
+            qos_locked->qosPacketQueue.queuePublish(copyFactory, pack_id, effectiveQos, effectiveRetain, subscriptionIdentifier, topic_override);
+    }
 
     PacketDropReason return_value = PacketDropReason::ClientOffline;
 
     if (c)
     {
-        return_value = c->writeMqttPacketAndBlameThisClient(copyFactory, effectiveQos, pack_id, effectiveRetain);
+        if (!c->isRetainedAvailable())
+            effectiveRetain = false;
+
+        return_value = c->writeMqttPacketAndBlameThisClient(copyFactory, effectiveQos, pack_id, effectiveRetain, subscriptionIdentifier, topic_override);
     }
 
     return return_value;
@@ -198,15 +221,16 @@ PacketDropReason Session::writePacket(PublishCopyFactory &copyFactory, const uin
  */
 bool Session::clearQosMessage(uint16_t packet_id, bool qosHandshakeEnds)
 {
-#ifndef NDEBUG
-    logger->logf(LOG_DEBUG, "Clearing QoS message for '%s', packet id '%d'. Left in queue: %d", client_id.c_str(), packet_id, qosPacketQueue.size());
-#endif
-
     bool result = false;
 
-    std::lock_guard<std::mutex> locker(qosQueueMutex);
-    if (requiresQoSQueueing())
-        result = qosPacketQueue.erase(packet_id);
+    MutexLocked<QoSData> qos_locked = qos.lock();
+
+#ifndef NDEBUG
+    logger->logf(LOG_DEBUG, "Clearing QoS message for '%s', packet id '%d'. Left in queue: %d", client_id.c_str(), packet_id, qos_locked->qosPacketQueue.size());
+#endif
+
+    if (!destroyOnDisconnect)
+        result = qos_locked->qosPacketQueue.erase(packet_id);
     else
     {
         result = true;
@@ -214,7 +238,7 @@ bool Session::clearQosMessage(uint16_t packet_id, bool qosHandshakeEnds)
 
     if (qosHandshakeEnds)
     {
-        increaseFlowControlQuota();
+        qos_locked->increaseFlowControlQuota();
     }
 
     return result;
@@ -236,18 +260,18 @@ bool Session::clearQosMessage(uint16_t packet_id, bool qosHandshakeEnds)
  */
 void Session::sendAllPendingQosData()
 {
-    Authentication &authentication = *ThreadGlobals::getAuth();
+    Authentication &authentication = ThreadGlobals::getThreadData()->authentication;
 
     std::shared_ptr<Client> c = makeSharedClient();
     if (c)
     {
-        std::vector<std::shared_ptr<QueuedPublish>> copiedPublishes;
+        std::vector<std::tuple<Publish, std::optional<std::string>, uint16_t>> copiedPublishes;
         std::vector<uint16_t> copiedQoS2Ids;
 
         {
-            std::lock_guard<std::mutex> locker(qosQueueMutex);
+            MutexLocked<QoSData> qos_locked = qos.lock();
 
-            std::shared_ptr<QueuedPublish> qp_ = qosPacketQueue.getTail();;
+            std::shared_ptr<QueuedPublish> qp_ = qos_locked->qosPacketQueue.getTail();;
             while (qp_)
             {
                 std::shared_ptr<QueuedPublish> qp = qp_;
@@ -257,34 +281,34 @@ void Session::sendAllPendingQosData()
 
                 if (pub.hasExpired() || (authentication.aclCheck(pub, pub.payload) != AuthResult::success))
                 {
-                    qosPacketQueue.erase(qp->getPacketId());
+                    qos_locked->qosPacketQueue.erase(qp->getPacketId());
                     continue;
                 }
 
-                if (flowControlQuota <= 0)
+                if (qos_locked->flowControlQuota <= 0)
                 {
                     logger->logf(LOG_WARNING, "Dropping QoS message(s) for client '%s', because it exceeds its receive maximum.", client_id.c_str());
-                    qosPacketQueue.erase(qp->getPacketId());
+                    qos_locked->qosPacketQueue.erase(qp->getPacketId());
                     continue;
                 }
 
-                flowControlQuota--;
+                qos_locked->flowControlQuota--;
 
-                copiedPublishes.push_back(qp);
+                copiedPublishes.emplace_back(pub, qp->getTopicOverride(), qp->getPacketId());
             }
 
-            for (const uint16_t packet_id : outgoingQoS2MessageIds)
+            for (const uint16_t packet_id : qos_locked->outgoingQoS2MessageIds)
             {
                 copiedQoS2Ids.push_back(packet_id);
             }
         }
 
-        for(std::shared_ptr<QueuedPublish> &qp : copiedPublishes)
+        for(std::tuple<Publish, std::optional<std::string>, uint16_t> &p : copiedPublishes)
         {
-            Publish &pub = qp->getPublish();
+            Publish &pub = std::get<Publish>(p);
             PublishCopyFactory fac(&pub);
             const bool retain = !c->isRetainedAvailable() ? false : pub.retain;
-            c->writeMqttPacketAndBlameThisClient(fac, pub.qos, qp->getPacketId(), retain);
+            c->writeMqttPacketAndBlameThisClient(fac, pub.qos, std::get<uint16_t>(p), retain, pub.subscriptionIdentifier, std::get<std::optional<std::string>>(p));
         }
 
         for(uint16_t id : copiedQoS2Ids)
@@ -296,7 +320,7 @@ void Session::sendAllPendingQosData()
     }
 }
 
-bool Session::hasActiveClient() const
+bool Session::hasActiveClient()
 {
     return !client.expired();
 }
@@ -306,9 +330,9 @@ void Session::clearWill()
     this->willPublish.reset();
 }
 
-std::shared_ptr<WillPublish> &Session::getWill()
+std::shared_ptr<WillPublish> Session::getWill()
 {
-    return this->willPublish;
+    return this->willPublish.getCopy();
 }
 
 void Session::setWill(WillPublish &&pub)
@@ -316,44 +340,45 @@ void Session::setWill(WillPublish &&pub)
     this->willPublish = std::make_shared<WillPublish>(std::move(pub));
 }
 
-void Session::setBridge(bool val)
+void Session::setClientType(ClientType val)
 {
-    this->bridge = val;
+    this->clientType = val;
 }
 
 void Session::addIncomingQoS2MessageId(uint16_t packet_id)
 {
     assert(packet_id > 0);
 
-    std::unique_lock<std::mutex> locker(qosQueueMutex);
-    incomingQoS2MessageIds.insert(packet_id);
+    MutexLocked<QoSData> qos_locked = qos.lock();
+    qos_locked->incomingQoS2MessageIds.insert(packet_id);
 }
 
 bool Session::incomingQoS2MessageIdInTransit(uint16_t packet_id)
 {
     assert(packet_id > 0);
 
-    std::unique_lock<std::mutex> locker(qosQueueMutex);
-    const auto it = incomingQoS2MessageIds.find(packet_id);
-    return it != incomingQoS2MessageIds.end();
+    MutexLocked<QoSData> qos_locked = qos.lock();
+    const auto it = qos_locked->incomingQoS2MessageIds.find(packet_id);
+    return it != qos_locked->incomingQoS2MessageIds.end();
 }
 
 bool Session::removeIncomingQoS2MessageId(u_int16_t packet_id)
 {
     assert(packet_id > 0);
 
-    std::unique_lock<std::mutex> locker(qosQueueMutex);
+    MutexLocked<QoSData> qos_locked = qos.lock();
 
 #ifndef NDEBUG
-    logger->logf(LOG_DEBUG, "As QoS 2 receiver: publish released (PUBREL) for '%s', packet id '%d'. Left in queue: %d", client_id.c_str(), packet_id, incomingQoS2MessageIds.size());
+    logger->logf(LOG_DEBUG, "As QoS 2 receiver: publish released (PUBREL) for '%s', packet id '%d'. Left in queue: %d",
+                 client_id.c_str(), packet_id, qos_locked->incomingQoS2MessageIds.size());
 #endif
 
     bool result = false;
 
-    const auto it = incomingQoS2MessageIds.find(packet_id);
-    if (it != incomingQoS2MessageIds.end())
+    const auto it = qos_locked->incomingQoS2MessageIds.find(packet_id);
+    if (it != qos_locked->incomingQoS2MessageIds.end())
     {
-        incomingQoS2MessageIds.erase(it);
+        qos_locked->incomingQoS2MessageIds.erase(it);
         result = true;
     }
 
@@ -362,35 +387,44 @@ bool Session::removeIncomingQoS2MessageId(u_int16_t packet_id)
 
 void Session::addOutgoingQoS2MessageId(uint16_t packet_id)
 {
-    std::unique_lock<std::mutex> locker(qosQueueMutex);
-    outgoingQoS2MessageIds.insert(packet_id);
+    MutexLocked<QoSData> qos_locked = qos.lock();
+    qos_locked->outgoingQoS2MessageIds.insert(packet_id);
 }
 
 void Session::removeOutgoingQoS2MessageId(u_int16_t packet_id)
 {
-    std::unique_lock<std::mutex> locker(qosQueueMutex);
+    MutexLocked<QoSData> qos_locked = qos.lock();
 
 #ifndef NDEBUG
-    logger->logf(LOG_DEBUG, "As QoS 2 sender: publish complete (PUBCOMP) for '%s', packet id '%d'. Left in queue: %d", client_id.c_str(), packet_id, outgoingQoS2MessageIds.size());
+    logger->logf(LOG_DEBUG, "As QoS 2 sender: publish complete (PUBCOMP) for '%s', packet id '%d'. Left in queue: %d",
+                 client_id.c_str(), packet_id, qos_locked->outgoingQoS2MessageIds.size());
 #endif
 
-    const auto it = outgoingQoS2MessageIds.find(packet_id);
-    if (it != outgoingQoS2MessageIds.end())
-        outgoingQoS2MessageIds.erase(it);
+    const auto it = qos_locked->outgoingQoS2MessageIds.find(packet_id);
+    if (it != qos_locked->outgoingQoS2MessageIds.end())
+        qos_locked->outgoingQoS2MessageIds.erase(it);
 
-    increaseFlowControlQuota();
+    qos_locked->increaseFlowControlQuota();
 }
 
 void Session::increaseFlowControlQuotaLocked()
 {
-    std::unique_lock<std::mutex> locker(qosQueueMutex);
-    increaseFlowControlQuota();
+    MutexLocked<QoSData> qos_locked = qos.lock();
+    qos_locked->increaseFlowControlQuota();
 }
 
 uint16_t Session::getNextPacketIdLocked()
 {
-    std::unique_lock<std::mutex> locker(qosQueueMutex);
-    return getNextPacketId();
+    MutexLocked<QoSData> qos_locked = qos.lock();
+    return qos_locked->getNextPacketId();
+}
+
+void Session::resetQoSData()
+{
+    MutexLocked<QoSData> qos_locked = qos.lock();
+    QoSData &q = *qos_locked;
+    QoSData new_q(ThreadGlobals::getSettings()->maxQosMsgPendingPerClient);
+    q = std::move(new_q);
 }
 
 /**
@@ -406,11 +440,11 @@ bool Session::getDestroyOnDisconnect() const
 
 void Session::setSessionProperties(uint16_t clientReceiveMax, uint32_t sessionExpiryInterval, bool clean_start, ProtocolVersion protocol_version)
 {
-    std::unique_lock<std::mutex> locker(qosQueueMutex);
+    MutexLocked<QoSData> qos_locked = qos.lock();
 
     // Flow control is not part of the session state, so/but/and because we call this function every time a client connects, we reset it properly.
-    this->flowControlQuota = clientReceiveMax;
-    this->flowControlCealing = clientReceiveMax;
+    qos_locked->flowControlQuota = clientReceiveMax;
+    qos_locked->flowControlCealing = clientReceiveMax;
 
     this->sessionExpiryInterval = sessionExpiryInterval;
 
@@ -442,7 +476,7 @@ uint32_t Session::getSessionExpiryInterval() const
     return this->sessionExpiryInterval;
 }
 
-uint32_t Session::getCurrentSessionExpiryInterval() const
+uint32_t Session::getCurrentSessionExpiryInterval()
 {
     if (!this->removalQueued || hasActiveClient())
         return this->sessionExpiryInterval;
@@ -451,5 +485,23 @@ uint32_t Session::getCurrentSessionExpiryInterval() const
     const uint32_t ageInSeconds = age.count();
     const uint32_t result = ageInSeconds <= this->sessionExpiryInterval ? this->sessionExpiryInterval - age.count() : 0;
     return result;
+}
+
+void Session::setLocalPrefix(const std::optional<std::string> &s)
+{
+    // A work-around for prefixes of session being accessed cross-thread. The std::optional sets the 'engaged' flag last, so this works.
+    if (this->local_prefix)
+        return;
+
+    this->local_prefix = s;
+}
+
+void Session::setRemotePrefix(const std::optional<std::string> &s)
+{
+    // A work-around for prefixes of session being accessed cross-thread. The std::optional sets the 'engaged' flag last, so this works.
+    if (this->remote_prefix)
+        return;
+
+    this->remote_prefix = s;
 }
 

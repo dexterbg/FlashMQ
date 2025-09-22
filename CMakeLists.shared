@@ -35,7 +35,6 @@ set(FLASHMQ_HEADERS
     ${RELPATH}plugin.h
     ${RELPATH}configfileparser.h
     ${RELPATH}sslctxmanager.h
-    ${RELPATH}timer.h
     ${RELPATH}iowrapper.h
     ${RELPATH}mosquittoauthoptcompatwrap.h
     ${RELPATH}settings.h
@@ -49,6 +48,7 @@ set(FLASHMQ_HEADERS
     ${RELPATH}enums.h
     ${RELPATH}threadlocalutils.h
     ${RELPATH}flashmq_plugin.h
+    ${RELPATH}flashmq_plugin_deprecated.h
     ${RELPATH}retainedmessagesdb.h
     ${RELPATH}persistencefile.h
     ${RELPATH}sessionsandsubscriptionsdb.h
@@ -75,6 +75,18 @@ set(FLASHMQ_HEADERS
     ${RELPATH}x509manager.h
     ${RELPATH}backgroundworker.h
     ${RELPATH}fmqmain.h
+    ${RELPATH}driftcounter.h
+    ${RELPATH}lockedweakptr.h
+    ${RELPATH}lockedsharedptr.h
+    ${RELPATH}globals.h
+    ${RELPATH}nocopy.h
+    ${RELPATH}fdmanaged.h
+    ${RELPATH}checkedweakptr.h
+    ${RELPATH}mutexowned.h
+    ${RELPATH}http.h
+    ${RELPATH}fmqsockaddr.h
+    ${RELPATH}flags.h
+    ${RELPATH}persistencefunctions.h
 )
 
 set(FLASHMQ_IMPLS
@@ -94,7 +106,6 @@ set(FLASHMQ_IMPLS
     ${RELPATH}plugin.cpp
     ${RELPATH}configfileparser.cpp
     ${RELPATH}sslctxmanager.cpp
-    ${RELPATH}timer.cpp
     ${RELPATH}iowrapper.cpp
     ${RELPATH}mosquittoauthoptcompatwrap.cpp
     ${RELPATH}settings.cpp
@@ -133,4 +144,13 @@ set(FLASHMQ_IMPLS
     ${RELPATH}x509manager.cpp
     ${RELPATH}backgroundworker.cpp
     ${RELPATH}fmqmain.cpp
+    ${RELPATH}driftcounter.cpp
+    ${RELPATH}lockedweakptr.cpp
+    ${RELPATH}globals.cpp
+    ${RELPATH}nocopy.cpp
+    ${RELPATH}fdmanaged.cpp
+    ${RELPATH}http.cpp
+    ${RELPATH}fmqsockaddr.cpp
+    ${RELPATH}fmqssl.cpp
+    ${RELPATH}persistencefunctions.cpp
     )

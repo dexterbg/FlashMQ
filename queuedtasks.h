@@ -13,14 +13,16 @@ See LICENSE for license details.
 
 #include <functional>
 #include <set>
-#include <map>
+#include <unordered_map>
 #include <memory>
 #include <chrono>
 
 struct QueuedTask
 {
     std::chrono::time_point<std::chrono::steady_clock> when;
+    std::chrono::milliseconds interval;
     uint32_t id = 0;
+    bool repeat = false;
     std::weak_ptr<std::function<void()>> f;
 
     bool operator<(const QueuedTask &rhs) const;
@@ -29,21 +31,22 @@ struct QueuedTask
 /**
  * @brief Contains delayed tasks to perform.
  *
- * At this point, it's for the plugin, and therefore is thread-local, and not protected with mutexes etc.
+ * At this point, it's not for cross-thread use, so not protected with mutexes etc.
  */
 class QueuedTasks
 {
     uint32_t nextId = 1;
     std::multiset<QueuedTask> queuedTasks;
-    std::map<uint32_t, std::shared_ptr<std::function<void()>>> tasks;
-    std::chrono::time_point<std::chrono::steady_clock> next = std::chrono::time_point<std::chrono::steady_clock>::max();
+    std::unordered_map<uint32_t, std::shared_ptr<std::function<void()>>> tasks;
 
 public:
     QueuedTasks();
-    uint32_t addTask(std::function<void()> f, uint32_t delayInMs);
+    uint32_t addTask(std::function<void()> f, uint32_t delayInMs, bool repeat=false);
     void eraseTask(uint32_t id);
     uint32_t getTimeTillNext() const;
     void performAll();
+    void clear();
+    size_t getTaskCount() const { return tasks.size(); }
 };
 
 #endif // QUEUEDTASKS_H

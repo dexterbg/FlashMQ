@@ -1,10 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <refentry
-    xml:id="flashmq.conf"
+    xml:id="flashmq.conf.5"
     xml:lang="en"
     xmlns="http://docbook.org/ns/docbook"
-    version="5.0"
-    xmlns:xlink="http://www.w3.org/1999/xlink">
+    version="5.2"
+    xmlns:xlink="http://www.w3.org/1999/xlink"
+    xmlns:xi="http://www.w3.org/2001/XInclude">
+
+  <info>
+    <biblioid class="uri">https://www.flashmq.org/man/flashmq.conf.5</biblioid>
+  </info>
 
   <refmeta>
     <refentrytitle>flashmq.conf</refentrytitle>
@@ -18,23 +23,40 @@
 
   <refsynopsisdiv xml:id="synopsis">
     <para>
-      The <filename>flashmq.conf</filename> file is the configuration used for configuring the FlashMQ MQTT broker. It doesn't necessarily have to be called <filename>flashmq.conf</filename>; the <command>flashmq</command> daemon program sports a <option>--config-file</option> parameter.
+       The <filename>flashmq.conf</filename> file is the configuration used for configuring the FlashMQ MQTT broker.
     </para>
   </refsynopsisdiv>
+
+  <refsect1 xml:id="config-location">
+    <title>Config location</title>
+    <para>
+      By default, the <command>flashmq</command> daemon expects to find its configuration file at <filename>/etc/flashmq/flashmq.conf</filename>, but this can be overriden using the <option>--config-file</option> command-line argument; see the <citerefentry><refentrytitle>flashmq</refentrytitle><manvolnum>1</manvolnum></citerefentry> man page for details.
+    </para>
+    <para>
+      Using the <link xlink:href="#include_dir"><option>include_dir</option></link> parameter in your config file, you can load all the <filename>*.conf</filename> files from that given directory.
+    </para>
+  </refsect1>
 
   <refsect1 xml:id="file-format">
     <title>File format</title>
     <para>
-      To set a parameter, its name must appear on a single line, followed by whitespace, followed by the parameter value.
+      To set a parameter, its name must appear on a single line, followed by one or more potentially quoted arguments.
+    </para>
+
+    <literallayout language="flashmq.conf" class="monospaced"><![CDATA[parameter-name1 parameter-value
+parameter-name2 'value with spaces'
+parameter-name3 "escaped \" quote"
+multi-value-param one 'two' "three" "with ' char"
+      ]]></literallayout>
+
+    <para>
+      Quoted values are the same as unquoted values when they don't need it. They are necessary for when argument values have spaces, for instance.
     </para>
     <para>
-      <option>parameter-name</option> <replaceable>parameter-value</replaceable>
+      When setting boolean values, <literal>yes</literal>/<literal>no</literal>, <literal>true</literal>/<literal>false</literal> and <literal>on</literal>/<literal>off</literal> can all be used.
     </para>
     <para>
-      When setting boolean values, <literal>yes/no</literal>, <literal>true/false</literal> and <literal>on/off</literal> can all be used.
-    </para>
-    <para>
-      To configure the listeners, use <option>listen</option> blocks, defined by { and }. See EXAMPLE LISTENERS for details.
+      To configure the listeners, use <option>listen</option> blocks, defined by <literal>{</literal> and <literal>}</literal>. See <link xlink:href="#example_listeners">EXAMPLE LISTENERS</link> for details.
     </para>
     <para>
       Lines beginning with the hash character (“<literal>#</literal>”) and empty lines are ignored. Thus, a line can be commented out by prepending a “<literal>#</literal>” to it.
@@ -45,7 +67,7 @@
     <title>Global parameters</title>
     <variablelist>
       <varlistentry xml:id="plugin">
-        <term><option>plugin</option> <replaceable>/path/to/plugin.so</replaceable></term>
+        <term><option>plugin</option> <filename>/path/to/plugin.so</filename></term>
         <listitem>
           <para>
             FlashMQ supports an ELF shared object (<filename>.so</filename> file) plugin interface to add functionality, authorization and authentication, because it’s hard to provide a declarative mechanism that works for everybody. See <filename>flashmq_plugin.h</filename> for the API and its documentation. It’s written in C++ for ease of passing FlashMQ internals without conversion to C, but you can basically just use a C++ compiler and program like it was C; the C++ constructs are simple.
@@ -69,7 +91,7 @@
       </varlistentry>
 
       <varlistentry xml:id="plugin_serialize_init">
-        <term><option>plugin_serialize_init</option> <replaceable>true/false</replaceable></term>
+        <term><option>plugin_serialize_init</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             There could be circumstances where the plugin code is mostly thread-safe, but not on initialization. Libmysqlclient for instance, needs a one-time initialization. To add to the confusion, Qt hides that away.
@@ -83,7 +105,7 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="plugin_serialize_auth_checks">
-        <term><option>plugin_serialize_auth_checks</option> <replaceable>true/false</replaceable></term>
+        <term><option>plugin_serialize_auth_checks</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             Like <option>plugin_serialize_init</option>, but then for all login and ACL checks.
@@ -100,7 +122,10 @@
         <term><option>plugin_timer_period</option> <replaceable>seconds</replaceable></term>
         <listitem>
           <para>
-            The FlashMQ auth plugin interface has a function that is called periodically this amount of seconds. This can be used to refresh state, commit data, etc.
+            The FlashMQ auth plugin interface has an optional function that is called periodically this amount of seconds. This can be used to refresh state, commit data, etc.
+          </para>
+          <para>
+            Setting a value of 0 disables it. You can enable and disable this timer with a config reload.
           </para>
           <para>
             See <filename>flashmq_plugin.h</filename> for details.
@@ -111,18 +136,15 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="log_file">
-        <term><option>log_file</option> <replaceable>/path/to/flashmq.log</replaceable></term>
+        <term><option>log_file</option> <filename>/path/to/flashmq.log</filename></term>
         <listitem>
           <para>
-            This configuration parameter sets the path to FlashMQ's log file. If you omit the, the output will go to stdout.
-          </para>
-          <para>
-            Default value: <filename>/var/log/flashmq/flashmq.log</filename>
+            This configuration parameter sets the path to FlashMQ's log file. If you omit this option from the config file, the output will go to stdout.
           </para>
         </listitem>
       </varlistentry>
-      <varlistentry xml:id="log_level">
-        <term><option>log_level</option> <replaceable>info/notice/warning/error/none</replaceable></term>
+      <varlistentry xml:id="log_level" condition="flashmq ≥ 1.11.0">
+        <term><option>log_level</option> <replaceable>debug</replaceable>|<replaceable>info</replaceable>|<replaceable>notice</replaceable>|<replaceable>warning</replaceable>|<replaceable>error</replaceable>|<replaceable>none</replaceable></term>
         <listitem>
           <para>
             Set the log level to specified level and above. That means <replaceable>notice</replaceable> will log <replaceable>notice</replaceable>, <replaceable>warning</replaceable> and <replaceable>error</replaceable>.
@@ -136,7 +158,7 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="log_debug">
-        <term><option>log_debug</option> <replaceable>true/false</replaceable></term>
+        <term><option>log_debug</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             Debug logging obviously creates a lot of log noise, so should only be done to diagnose problems.
@@ -150,7 +172,7 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="log_subscriptions">
-        <term><option>log_subscriptions</option> <replaceable>true/false</replaceable></term>
+        <term><option>log_subscriptions</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             Default value: <literal>false</literal>
@@ -158,7 +180,7 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="allow_unsafe_clientid_chars">
-        <term><option>allow_unsafe_clientid_chars</option> <replaceable>true/false</replaceable></term>
+        <term><option>allow_unsafe_clientid_chars</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             If you have topics with client IDs in it, people can possibly manipulate your ACL checking by saying their client ID is 'John+foobar'. Audit your security before you allow this.
@@ -169,7 +191,7 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="allow_unsafe_username_chars">
-        <term><option>allow_unsafe_username_chars</option> <replaceable>true/false</replaceable></term>
+        <term><option>allow_unsafe_username_chars</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             If you have topics with usernames in it, people can possibly manipulate your ACL checking by saying their username is 'John+foobar'. Audit your security before you allow this.
@@ -193,11 +215,14 @@
           </para>
         </listitem>
       </varlistentry>
-      <varlistentry xml:id="client_max_write_buffer_size">
+      <varlistentry xml:id="client_max_write_buffer_size" condition="flashmq ≥ 1.4.4">
         <term><option>client_max_write_buffer_size</option> <replaceable>bytes</replaceable></term>
         <listitem>
           <para>
             The client's write buffer is where packets are stored before the event loop has the chance to flush them out. Any time a client's connection is bad and bytes can't be flushed, this buffer fills. So, there's good reason to limit this to something sensible. A good indication is your average packet size (or better yet, a configured <option>max_packet_size</option>) multiplied by the amount of packets you want to be able to buffer.
+          </para>
+          <para>
+            Despite the name, this settings also control the read buffer's maximum size. Having a bigger read buffer may be necessary when you know your clients receive many packets.
           </para>
           <para>
             Note that it's an approximate value and not a hard limit. Buffer sizes only grow by powers of two, and buffers are always allowed to grow to make place for ping packets. Additionally, upon arrival of large packets (up to <option>max_packet_size</option> bytes), room will be made up to twice their size. So, you may also want to reduce <option>max_packet_size</option> from the default.
@@ -228,7 +253,7 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="mosquitto_password_file">
-        <term><option>mosquitto_password_file</option> <replaceable>/foo/bar/mosquitto_password_file</replaceable></term>
+        <term><option>mosquitto_password_file</option> <filename>/foo/bar/mosquitto_password_file</filename></term>
         <listitem>
           <para>
             File with usernames and hashed+salted passwords as generated by Mosquitto's <command>mosquitto_passwd</command>.
@@ -239,7 +264,7 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="mosquitto_acl_file">
-        <term><option>mosquitto_acl_file</option> <replaceable>/foo/bar/mosquitto_acl_file</replaceable></term>
+        <term><option>mosquitto_acl_file</option> <filename>/foo/bar/mosquitto_acl_file</filename></term>
         <listitem>
           <para>
             ACL (access control lists) for users, anonymous users and patterns expandable with %u (username) and %c (clientid). Format is Mosquitto's acl_file.
@@ -247,7 +272,7 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="allow_anonymous">
-        <term><option>allow_anonymous</option> <replaceable>true/false</replaceable></term>
+        <term><option>allow_anonymous</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
               This option can be overriden on a per-listener basis; see <link xlink:href="#listen__allow_anonymous"><option>listener.allow_anonymous</option></link>.
@@ -257,8 +282,8 @@
           </para>
         </listitem>
       </varlistentry>
-      <varlistentry xml:id="zero_byte_username_is_anonymous">
-        <term><option>zero_byte_username_is_anonymous</option> <replaceable>true/false</replaceable></term>
+      <varlistentry xml:id="zero_byte_username_is_anonymous" condition="flashmq ≥ 1.11.0">
+        <term><option>zero_byte_username_is_anonymous</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             The proper way to signal an anonymous client is by setting the 'username present' flag in the CONNECT packet to 0, which in MQTT3 also demands the absence of a password. However, there are also clients out there that set the 'username present' flag to 1 and then give an empty username. This is an undesirable situation, because it means there are two ways to identify an anonymous client.
@@ -303,7 +328,7 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="quiet">
-        <term><option>quiet</option> <replaceable>true/false</replaceable></term>
+        <term><option>quiet</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             Don't log LOG_INFO and LOG_NOTICE. This is useful when you have a lot of foot traffic, because otherwise the log gets filled with connect/disconnect notices.
@@ -317,20 +342,47 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="storage_dir">
-        <term><option>storage_dir</option> <replaceable>/path/to/dir</replaceable></term>
+        <term><option>storage_dir</option> <filename>/path/to/dir</filename></term>
         <listitem>
           <para>
-            Location to store sessions, subscriptions and retained messages.
-            Not specifying this will turn off persistence.
+            Location to store sessions, subscriptions and retained messages. Not specifying this will turn off persistence.
+          </para>
+        </listitem>
+      </varlistentry>
+      <varlistentry xml:id="save_state_interval" condition="flashmq ≥ 1.15.1">
+        <term><option>save_state_interval</option> <replaceable>seconds</replaceable></term>
+        <listitem>
+          <para>
+            The interval at which the state is saved, if enabled with <option>storage_dir</option>.
+          </para>
+          <para>
+            This setting is also applied on reload.
+          </para>
+          <para>
+            Default: 3623
+          </para>
+        </listitem>
+      </varlistentry>
+      <varlistentry xml:id="persistence_data_to_save" condition="flashmq ≥ 1.24.0">
+        <term><option>persistence_data_to_save</option> <replaceable>all|sessions_and_subscriptions|retained_messages|bridge_info</replaceable></term>
+        <listitem>
+          <para>
+              When a <option>storage_dir</option> is defined, specify which information should be saved. The arguments are a list of one or more of the specified options, and can be negated with a !. Meaning like: <literal>all !retained_messages</literal>. The order is relevant. If you end with <literal>all</literal>, it overrides the previous.
+          </para>
+          <para>
+            The default is <literal>all</literal>, but as soon as this option is defined, it's cleared, and the desired list has to be composed.
           </para>
         </listitem>
       </varlistentry>
       <varlistentry>
-        <term xml:id="max_qos_msg_pending_per_client"><option>max_qos_msg_pending_per_client</option></term>
-        <term xml:id="max_qos_bytes_pending_per_client"><option>max_qos_bytes_pending_per_client</option></term>
+        <term xml:id="max_qos_msg_pending_per_client"><option>max_qos_msg_pending_per_client</option> <replaceable>number</replaceable></term>
+        <term xml:id="max_qos_bytes_pending_per_client"><option>max_qos_bytes_pending_per_client</option> <replaceable>bytes</replaceable></term>
         <listitem>
           <para>
             There is a limit to how many QoS packets can be stored in a session, so you can define a maximum amount of messages and bytes. If any of these is exceeded, the packet is dropped.
+          </para>
+          <para>
+            Note that changing <option>max_qos_msg_pending_per_client</option> only takes effect for new clients (also when picking up existing sessions). This is largely due to it being part of the MQTT5 connection handshake and is supposed to be adhered to.
           </para>
           <para>
             Defaults:
@@ -345,7 +397,41 @@
           </itemizedlist>
         </listitem>
       </varlistentry>
-      <varlistentry xml:id="max_incoming_topic_alias_value">
+      <varlistentry xml:id="max_qos" condition="flashmq ≥ 1.23.0">
+        <term><option>max_qos</option> <replaceable>qos_value</replaceable></term>
+        <listitem>
+          <para>
+            The maximum QoS value FlashMQ will allow clients to use for subscriptions, publishes and wills. Subscriptions will be downgraded to this value. Publishes and wills will cause a disconnect for MQTT5 clients, and the action configured with <link xlink:href="#mqtt3_qos_exceed_action"><option>mqtt3_qos_exceed_action</option></link> for MQTT3 clients.
+          </para>
+          <para>
+            The value is updated on config reload, but only for new clients. The reason is that the max QoS is part of the handshake in MQTT5, and clients will be surprised (and cause disconnects) if that changes during the lifetime of a connection. For consistency, the MQTT3 clients behave the same.
+          </para>
+          <para>
+            This setting is also available per listener.
+          </para>
+          <para>
+            Default value: <literal>2</literal>
+          </para>
+        </listitem>
+      </varlistentry>
+      <varlistentry xml:id="mqtt3_qos_exceed_action" condition="flashmq ≥ 1.23.0">
+        <term><option>mqtt3_qos_exceed_action</option> <replaceable>drop|disconnect</replaceable></term>
+        <listitem>
+          <para>
+            Unlike MQTT5, MQTT3 doesn't have defined behavior for exceeding a configured maximum QoS (see <link xlink:href="#max_qos"><option>max_qos</option></link> ). This allows the behavior to be controlled.
+          </para>
+          <para>
+            In case of <literal>drop</literal> the client gets an acknowledgement as if the publish has succeeded, to avoid stale in-flight packets.
+          </para>
+          <para>
+            This setting is also available per listener.
+          </para>
+          <para>
+            Default value: <literal>disconnect</literal>
+          </para>
+        </listitem>
+      </varlistentry>
+      <varlistentry xml:id="max_incoming_topic_alias_value" condition="flashmq ≥ 1.4.2">
         <term><option>max_incoming_topic_alias_value</option> <replaceable>number</replaceable></term>
         <listitem>
           <para>
@@ -359,7 +445,7 @@
           </para>
         </listitem>
       </varlistentry>
-      <varlistentry xml:id="max_outgoing_topic_alias_value">
+      <varlistentry xml:id="max_outgoing_topic_alias_value" condition="flashmq ≥ 1.4.2">
         <term><option>max_outgoing_topic_alias_value</option> <replaceable>number</replaceable></term>
         <listitem>
           <para>
@@ -384,7 +470,7 @@
       </varlistentry>
 
       <varlistentry xml:id="wills_enabled">
-        <term><option>wills_enabled</option> <replaceable>true/false</replaceable></term>
+        <term><option>wills_enabled</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             When disabled, the server will not set last will and testament specified by connecting clients.
@@ -396,13 +482,20 @@
       </varlistentry>
 
       <varlistentry xml:id="retained_messages_mode">
-        <term><option>retained_messages_mode</option> <replaceable>enabled/downgrade/drop/disconnect_with_error</replaceable></term>
+        <term><option>retained_messages_mode</option> <replaceable>enabled</replaceable>|<replaceable>enabled_without_persistence</replaceable>|<replaceable>downgrade</replaceable>|<replaceable>drop</replaceable>|<replaceable>disconnect_with_error</replaceable></term>
         <listitem>
           <para>
             Retained messages can be a strain on the server you may not need. You can set various ways of dealing with them:
           </para>
+          <!-- TODO: Turn values into `<varlistentry>` too. -->
           <para>
             <filename>enabled</filename>. This is normal operation.
+          </para>
+          <para condition="flashmq ≥ 1.15.1">
+            <filename>enabled_without_persistence</filename>. Like 'normal', except it won't store them to disk if <option>storage_dir</option> is defined.
+          </para>
+          <para condition="flashmq ≥ 1.16.0">
+            <filename>enabled_without_retaining</filename>. This somewhat counter-intuitive sounding mode is like <option>downgrade</option>, except that the 'retain' flag is not removed. This allows MQTT5 subscribers that subscribe with 'retain as published' to see which messages were originally sent as retained. It's just that FlashMQ won't retain them.
           </para>
           <para>
             <filename>downgrade</filename>. The retain flag is removed and treated like a normal publish.
@@ -426,12 +519,12 @@
             Use this to limit the life time of retained messages. Without this, the amount of retained messages may never decrease.
           </para>
           <para>
-            Default value: <filename>4294967296</filename>
+            Default value: <filename>4294967295</filename>
           </para>
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="retained_messages_delivery_limit">
+      <varlistentry xml:id="retained_messages_delivery_limit" condition="flashmq ≥ 1.6.7">
         <term><option>retained_messages_delivery_limit</option> <replaceable>number</replaceable></term>
         <listitem>
           <para>
@@ -440,23 +533,89 @@
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="retained_messages_node_limit">
+      <varlistentry xml:id="retained_messages_node_limit" condition="flashmq ≥ 1.8.4">
         <term><option>retained_messages_node_limit</option> <replaceable>number</replaceable></term>
         <listitem>
           <para>
-            When clients place a subscription, they will get the retained messages matching that subscription. Even though traversing the retained message tree is deprioritized in favor of other traffic, it will still cause CPU load until it's done. If you have a tree with millions of nodes and clients subscribe to `#`, this is potentially unwanted. You can use this setting to limit how many nodes of the retrained tree are traversed. 
+            When clients place a subscription, they will get the retained messages matching that subscription. Even though traversing the retained message tree is deprioritized in favor of other traffic, it will still cause CPU load until it's done. If you have a tree with millions of nodes and clients subscribe to <literal>#</literal>, this is potentially unwanted. You can use this setting to limit how many nodes of the retrained tree are traversed.
           </para>
           <para>
-            Note that the topic `one/two/three` is three nodes, and each node doesn't necessarilly need to contain a message.
+            Note that the topic <literal>one/two/three</literal> is three nodes, and each node doesn't necessarilly need to contain a message.
           </para>
           <para>
-            Default value: <filename>4294967296</filename>
+            Default value: <filename>4294967295</filename>
           </para>
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="websocket_set_real_ip_from">
-        <term><option>websocket_set_real_ip_from</option> <replaceable>inet4_address/inet6_address</replaceable></term>
+      <varlistentry xml:id="set_retained_message_defer_timeout" condition="flashmq ≥ 1.14.0">
+        <term><option>set_retained_message_defer_timeout</option> <replaceable>milliseconds</replaceable></term>
+        <listitem>
+          <para>
+            The time after which FlashMQ will fall back to (b)locking vs queued mode for setting retained messages. 0, the default, disables queued mode altogether. It's disabled by default because it can incur some extra CPU and memory overhead.
+          </para>
+          <para>
+            Each retained message lives in a node in a tree. The topic 'one/two/three' is three nodes. When a node in that tree does not exist yet, it needs to be created. This requires a write lock on the tree. At this point, other threads reading from or writing to the retained message tree need to wait. This can cause a compounding blocking effect, especially if many threads do it at once.
+          </para>
+          <para>
+            This feature is to favor server responsiveness vs the speed at which retained messages become available in the server. It is primarily useful for when you have a lot of retained messages on different/changing topics. If at first a retained message can't be set, the action to do so will be retried in the event loop, asynchronously.
+          </para>
+          <para>
+            This setting determines the maximum amount of time to defer setting a retained message, after which it will fall back to using locks.
+          </para>
+          <para>
+            Also see <option>set_retained_message_defer_timeout_spread</option>
+          </para>
+          <para>
+            Default value: <filename>0</filename>
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="set_retained_message_defer_timeout_spread" condition="flashmq ≥ 1.14.0">
+        <term><option>set_retained_message_defer_timeout_spread</option> <replaceable>milliseconds</replaceable></term>
+        <listitem>
+          <para>
+            For <option>set_retained_message_defer_timeout</option>, the amount of random spread between 0 and this value for the timeout. This spreads out locking over time, reducing contention.
+          </para>
+          <para>
+            Default value: <filename>1000</filename>
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="retained_message_node_lifetime" condition="flashmq ≥ 1.14.0">
+        <term><option>retained_message_node_lifetime</option> <replaceable>seconds</replaceable></term>
+        <listitem>
+          <para>
+            The grace period after which a retained message node is eligible for deletion. The topic 'one/two/three' is three nodes, and if that topic had a message, it would be contained in 'three'.
+          </para>
+          <para>
+            FlashMQ will periodically clear out retained message nodes that have no message anymore. This is required to save memory. But, when you receive retained messages on the same topics repeatedly, it may be beneficial to keep the nodes around, to avoid the need for locks to recreate them. If you know that retained messages come and go within a certain period, it's benificial to set this value so that no unnecessary node destruction and creation takes place.
+          </para>
+          <para>
+            Default value: <filename>0</filename>
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="subscription_node_lifetime" condition="flashmq ≥ 1.15.1">
+        <term><option>subscription_node_lifetime</option> <replaceable>seconds</replaceable></term>
+        <listitem>
+          <para>
+            The grace period after which a subscription node is eligible for deletion. The subscription 'one/two/three' is three nodes.
+          </para>
+          <para>
+            FlashMQ will periodically clear our nodes in the subscription tree that have no entries anymore. This is required to save memory. But, when clients place the same subscriptions repeatedly, it may be beneficial to keep the nodes around, to avoid the need for locks to recreate them. If you know that certain subscription patterns come and go within a certain period, it's benificial to set this value so that no unnecessary node destruction and creation takes place.
+          </para>
+          <para>
+            Default value: <filename>3600</filename>
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="websocket_set_real_ip_from" condition="flashmq ≥ 1.2.0">
+        <term><option>websocket_set_real_ip_from</option> <replaceable>inet4_address</replaceable>|<replaceable>inet6_address</replaceable></term>
         <listitem>
           <para>
               HTTP proxies in front of the websocket listeners can set the <replaceable>X-Real-IP</replaceable> header to identify the original connecting client. With <option>websocket_set_real_ip_from</option> you can mark IP networks as trusted. By default, clients are not trusted, to avoid spoofing.
@@ -473,8 +632,8 @@
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="shared_subscription_targeting">
-        <term><option>shared_subscription_targeting</option> <replaceable>round_robin/sender_hash</replaceable></term>
+      <varlistentry xml:id="shared_subscription_targeting" condition="flashmq ≥ 1.2.0">
+        <term><option>shared_subscription_targeting</option> <replaceable>round_robin</replaceable>|<replaceable>sender_hash</replaceable>|<replaceable>first</replaceable></term>
         <listitem>
           <para>
             When having multiple subscribers on a shared subscription (like '$share/myshare/jane/doe'), select how the messages should be distributed over the subscribers.
@@ -486,12 +645,15 @@
             <replaceable>sender_hash</replaceable>. Selects a receiver deterministically based on the hash of the client ID of the sender. The selected subscriber will depend on how many subscribers there are, so if some disconnect, the distribution will change. Moreover, the selection may also change when FlashMQ cleans up empty spaces in the list of shared subscribers.
           </para>
           <para>
+            <replaceable>first</replaceable>. Selects the first subscriber in the list. This mode can be useful for fallback. When one client disappears, the other will seamlessly take over.
+          </para>
+          <para>
             Default: <replaceable>round_robin</replaceable>
           </para>
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="minimum_wildcard_subscription_depth">
+      <varlistentry xml:id="minimum_wildcard_subscription_depth" condition="flashmq ≥ 1.9.0">
         <term><option>minimum_wildcard_subscription_depth</option> <replaceable>number</replaceable></term>
         <listitem>
           <para>
@@ -506,8 +668,8 @@
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="wildcard_subscription_deny_mode">
-        <term><option>wildcard_subscription_deny_mode</option> <replaceable>deny_all/deny_retained_only</replaceable></term>
+      <varlistentry xml:id="wildcard_subscription_deny_mode" condition="flashmq ≥ 1.9.0">
+        <term><option>wildcard_subscription_deny_mode</option> <replaceable>deny_all</replaceable>|<replaceable>deny_retained_only</replaceable></term>
         <listitem>
           <para>
             For <option>minimum_wildcard_subscription_depth</option>, specify what you want to deny. Trying to give a client all retained messages can cause quite some load, so only denying the retained messages upon receiving a broad wildcard subscription can be useful if you have a low enough general message volume, but a high number of retained messages. 
@@ -518,7 +680,43 @@
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="include_dir">
+      <varlistentry xml:id="overload_mode" condition="flashmq ≥ 1.12.0">
+        <term><option>overload_mode</option> <replaceable>log</replaceable>|<replaceable>close_new_clients</replaceable></term>
+        <listitem>
+          <para>
+            Define the action to perform when the value defined with <option>max_event_loop_drift</option> is exceeded.
+          </para>
+          <para>
+            When a server is (re)started, and hundreds of thousands of clients connect, the SSL handshaking and authenticating can be so heavy that it doesn't get to clients in time. They will then reconnect and try again, and get stuck in a loop. This option is to mitigate that. With <literal>close_new_clients</literal>, new clients will be closed immediately after connecting while the server is overloaded. This will allow the worker threads to process the new clients in a controlled manner.
+          </para>
+          <para>
+              For really large deployments, this can be augmented with extra rate limiting in iptables, or other firewalls. A stateless method is preferred, like: <literal>iptables -I INPUT -p tcp -m multiport --dports 8883,1883 --syn -m hashlimit --hashlimit-name newmqttconns --hashlimit-above 10000/second --hashlimit-burst 15000 -j DROP</literal>
+          </para>
+          <para>
+            The current default is <literal>log</literal>, but that will likely change in the future.
+          </para>
+          <para>
+            Default: <literal>log</literal>
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="max_event_loop_drift" condition="flashmq ≥ 1.12.0">
+        <term><option>max_event_loop_drift</option> <replaceable>milliseconds</replaceable></term>
+        <listitem>
+          <para>
+            For <option>overload_mode</option>, the maximum permissible thread drift before the overload action is taken.
+          </para>
+          <para>
+            The drift values considered are those of the main loop, in which clients are accepted, and the median of all worker threads.
+          </para>
+          <para>
+            Default: <literal>2000</literal>
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="include_dir" condition="flashmq ≥ 1.7.0">
         <term><option>include_dir</option> <replaceable>/path/to/dir</replaceable></term>
         <listitem>
           <para>
@@ -526,6 +724,24 @@
           </para>
           <para>
             An error is generated when the directory is not there. This is to protect against running incorrect configurations by accident, when the dir has been renamed, for example.
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="subscription_identifiers_enabled" condition="flashmq ≥ 1.18.0">
+        <term><option>subscription_identifiers_enabled</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
+        <listitem>
+          <para>
+            Subscription identifiers allow clients to see which subscription was responsible for a message. Publish messages will contain the identifier included in the original subscription.
+          </para>
+          <para>
+            Enabling will prevent FlashMQ from using optimizations involving packet reuse, because the packets are unique per client when it contains a subscription identifier. Therefore you may want to assess the performance difference in high message volume deployments.
+          </para>
+          <para>
+            As per the spec, clients sending subscription identifiers when the server reported the feature as unavailable will cause them to be disconnected. This has the side effect that changing this setting on a running server will disconnect clients when they send a subscription with an identifier in it. This was chosen as behavior over the alternatives, because of simplicity and operator control (otherwise it can't be turned off at all for existing clients).
+          </para>
+          <para>
+            Default value: <literal>true</literal>
           </para>
         </listitem>
       </varlistentry>
@@ -570,40 +786,24 @@
         </listitem>
       </varlistentry>
       <varlistentry xml:id="protocol">
-        <term><option>protocol</option></term>
+        <term><option>protocol</option> <replaceable>mqtt</replaceable>|<replaceable>websockets</replaceable>|<replaceable>acme</replaceable></term>
         <listitem>
           <para>
-            Valid values:
-            <simplelist type="horiz">
-              <member>
-                <literal>mqtt</literal>
-              </member>
-               <member>
-                <literal>websockets</literal>
-              </member>
-            </simplelist>
+            This is a required parameter.
+          </para>
+          <para>
+              For <literal>acme</literal>, see <link xlink:href="#listen__acme_redirect_url">acme_redirect_url</link>.
           </para>
         </listitem>
       </varlistentry>
       <varlistentry xml:id="inet_protocol">
-        <term><option>inet_protocol</option></term>
+        <term><option>inet_protocol</option> <replaceable>ip4_ip6</replaceable>|<replaceable>ip4</replaceable>|<replaceable>ip6</replaceable>|<replaceable>unix</replaceable></term>
         <listitem>
           <para>
-            Valid values:
-            <simplelist type="horiz">
-              <member>
-                <literal>ip4_ip6</literal>
-              </member>
-              <member>
-                <literal>ip4</literal>
-              </member>
-              <member>
-                <literal>ip6</literal>
-              </member>
-            </simplelist>
-            <para>
-              Default: ip4_ip6
-            </para>
+              When using <literal>unix</literal>, a <option>unix_socket_path</option> is required.
+          </para>
+          <para>
+            Default: <literal>ip4_ip6</literal>
           </para>
         </listitem>
       </varlistentry>
@@ -620,6 +820,47 @@
         <listitem>
           <para>
             Default: ::0
+          </para>
+        </listitem>
+      </varlistentry>
+      <varlistentry xml:id="unix_socket_path" condition="flashmq ≥ 1.22.0">
+        <term><option>unix_socket_path</option> <replaceable>path</replaceable></term>
+        <listitem>
+          <para>
+            When using <literal>unix</literal> for <option>inet_protocol</option>, the file path of the socket.
+          </para>
+          <para>
+            FlashMQ will remove pre-existing socket files if they already exist.
+          </para>
+        </listitem>
+      </varlistentry>
+      <varlistentry xml:id="unix_socket_user" condition="flashmq ≥ 1.23.0">
+        <term><option>unix_socket_user</option> <replaceable>user</replaceable></term>
+        <listitem>
+          <para>
+            Use this to set the owner of the socket. It will always be attempted to set it, but a warning may be logged if not successful. Users may be specified as numeric or names.
+          </para>
+          <para>
+            A config test will not verify the existence of users, for portability.
+          </para>
+        </listitem>
+      </varlistentry>
+      <varlistentry xml:id="unix_socket_group" condition="flashmq ≥ 1.23.0">
+        <term><option>unix_socket_group</option> <replaceable>group</replaceable></term>
+        <listitem>
+          <para>
+            Use this to set the group of the socket. It will always be attempted to set it, but a warning may be logged if not successful. Groups may be specified as numeric or names.
+          </para>
+          <para>
+            A config test will not verify the existence of groups, for portability.
+          </para>
+        </listitem>
+      </varlistentry>
+      <varlistentry xml:id="unix_socket_mode" condition="flashmq ≥ 1.23.0">
+        <term><option>unix_socket_mode</option> <replaceable>mode</replaceable></term>
+        <listitem>
+          <para>
+              Use this to specify the permission mode of the unix socket, like <literal>600</literal>.
           </para>
         </listitem>
       </varlistentry>
@@ -640,7 +881,22 @@
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="client_verification_ca_file">
+      <varlistentry xml:id="listen__minimum_tls_version" condition="flashmq ≥ 1.20.0">
+        <term><option>minimum_tls_version</option> <replaceable>tlsv1.1</replaceable>|<replaceable>tlsv1.2</replaceable>|<replaceable>tlsv1.3</replaceable></term>
+        <listitem>
+          <para>
+            Set minimum supported TLS version for TLS listeners. Note that setting this value low many not actually enable that protocol version if OpenSSL won't support it (anymore).
+          </para>
+          <para>
+            The TLS version clients use is logged.
+          </para>
+          <para>
+            Default: <replaceable>tlsv1.1</replaceable>
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="client_verification_ca_file" condition="flashmq ≥ 1.8.0">
         <term><option>client_verification_ca_file</option> <replaceable>/foobar/client_authority.crt</replaceable></term>
         <listitem>
           <para>
@@ -652,7 +908,7 @@
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="client_verification_ca_dir">
+      <varlistentry xml:id="client_verification_ca_dir" condition="flashmq ≥ 1.8.0">
         <term><option>client_verification_ca_dir</option> <replaceable>/foobar/dir_with_certificates</replaceable></term>
         <listitem>
           <para>
@@ -667,8 +923,8 @@
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="client_verification_still_do_authn">
-        <term><option>client_verification_still_do_authn</option> <replaceable>true/false</replaceable></term>
+      <varlistentry xml:id="client_verification_still_do_authn" condition="flashmq ≥ 1.8.0">
+        <term><option>client_verification_still_do_authn</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             When using X509 client authentication with <option>client_verification_ca_file</option> or <option>client_verification_ca_dir</option>, the username will not be checked with a user database or a plugin by default. Set this option to <literal>true</literal> to override that.
@@ -676,8 +932,53 @@
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="listen__allow_anonymous">
-        <term><option>allow_anonymous</option> <replaceable>true/false</replaceable></term>
+      <varlistentry xml:id="listen__acme_redirect_url" condition="flashmq ≥ 1.22.0">
+        <term><option>acme_redirect_url</option> <replaceable>http://example.com/</replaceable></term>
+        <listitem>
+          <para>
+            This allows an ACME (automated certificate management environment) challenge to be redirected elsewhere. This allows decoupling of the certificate creation from the host(s) that run FlashMQ.
+          </para>
+          <para>
+            This can either be configured on a dedicated listener with <option>protocol</option> <literal>acme</literal>, or multiplexed on a non-SSL <literal>mqtt</literal> or <literal>websockets</literal> listener.
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="listen__drop_on_absent_certificate" condition="flashmq ≥ 1.22.0">
+        <term><option>drop_on_absent_certificate</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
+        <listitem>
+          <para>
+            When both <option>privkey</option> and <option>fullchain</option> are absent, don't create this listener. This can help in situations where you don't have the certificate and key yet, but you are expecting them.
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="listen__only_allow_from" condition="flashmq ≥ 1.22.0">
+        <term><option>only_allow_from</option> <replaceable>inet4_address</replaceable>|<replaceable>inet6_address</replaceable></term>
+        <listitem>
+          <para>
+            When set, restricts the listener to the source address/network given.
+          </para>
+          <para>
+            You can repeat the option to allow multiple addresses/networks. Valid notations are <replaceable>1.2.3.4</replaceable>, <replaceable>1.2.3.4/16</replaceable>, <replaceable>1.2.0.0/16</replaceable>, <replaceable>2a01:1337::1</replaceable>, <replaceable>2a01:1337::1/64</replaceable>, etc.
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="listen__deny_from" condition="flashmq ≥ 1.22.0">
+        <term><option>deny_from</option> <replaceable>inet4_address</replaceable>|<replaceable>inet6_address</replaceable></term>
+        <listitem>
+          <para>
+            Block connections from this address or network.
+          </para>
+          <para>
+            You can repeat the option multiple times. Valid notations are <replaceable>1.2.3.4</replaceable>, <replaceable>1.2.3.4/16</replaceable>, <replaceable>1.2.0.0/16</replaceable>, <replaceable>2a01:1337::1</replaceable>, <replaceable>2a01:1337::1/64</replaceable>, etc.
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="listen__allow_anonymous" condition="flashmq ≥ 1.10.0">
+        <term><option>allow_anonymous</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             This allows you to override the <link xlink:href="#allow_anonymous">global <option>allow_anonymous</option></link> setting on the listener level.
@@ -685,8 +986,17 @@
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="haproxy">
-        <term><option>haproxy</option> <replaceable>true/false</replaceable></term>
+      <varlistentry xml:id="listen__overload_mode" condition="flashmq ≥ 1.21.0">
+        <term><option>overload_mode</option> <replaceable>log</replaceable>|<replaceable>close_new_clients</replaceable></term>
+        <listitem>
+          <para>
+            This allows you to override the <link xlink:href="#overload_mode">global <option>overload_mode</option></link> setting on the listener level.
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="haproxy" condition="flashmq ≥ 1.1.0">
+        <term><option>haproxy</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             Setting the listener to haproxy makes it expect the PROXY protocol and set client source address to the original client. Make sure this listener is private / firewalled, otherwise anybody can set a different source address.
@@ -702,13 +1012,59 @@
           </para>
         </listitem>
       </varlistentry>
+
+      <varlistentry xml:id="tcp_nodelay" condition="flashmq ≥ 1.13.0">
+        <term><option>tcp_nodelay</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
+        <listitem>
+          <para>
+            <option>tcp_nodelay</option> will cause the <literal>TCP_NODELAY</literal> option to be set for the listener's socket(s), and therefore for all clients accepted on that listener.
+          </para>
+          <para>
+            <literal>TCP_NODELAY</literal> is a OS TCP-layer option that will cause messages written by FlashMQ to the socket to be flushed immediately, without letting Nagle's algorithm (the default) collect small outgoing TCP packets into bigger packets.
+          </para>
+          <para>
+            Foregoing Nagle's algorithm by setting <option>tcp_nodelay</option> to <replaceable>true</replaceable>&#xa0;<emphasis>may</emphasis> decrease latency, at the likely cost of some network efficiency.
+          </para>
+          <para>
+            Default: <replaceable>false</replaceable>
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="listen__max_buffer_size" condition="flashmq ≥ 1.22.0">
+        <term><option>max_buffer_size</option> <replaceable>number</replaceable></term>
+        <listitem>
+          <para>
+            Override the <option>client_max_write_buffer_size</option> for this listener. This is especially useful when this listener is the receiving side of a bridge, because these clients will likely see more traffic.
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="listen__max_qos" condition="flashmq ≥ 1.23.0">
+        <term><option>max_qos</option> <replaceable>qos_value</replaceable></term>
+        <listitem>
+          <para>
+              Per-listener counterpart of <link xlink:href="#max_qos"><option>max_qos</option></link>.
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="listen__mqtt3_qos_exceed_action" condition="flashmq ≥ 1.23.0">
+        <term><option>mqtt3_qos_exceed_action</option> <replaceable>drop|disconnect</replaceable></term>
+        <listitem>
+          <para>
+              Per-listener counterpart of <link xlink:href="#mqtt3_qos_exceed_action"><option>mqtt3_qos_exceed_action</option></link>.
+          </para>
+        </listitem>
+      </varlistentry>
+
     </variablelist>
   </refsect1>
 
-  <refsect1 xml:id="example_config">
+  <refsect1 xml:id="example_listeners">
     <title>Example listeners</title>
 
-    <literallayout class="monospaced"><![CDATA[listen {
+    <literallayout language="flashmq.conf" class="monospaced"><![CDATA[listen {
   protocol mqtt
   inet_protocol ip4_ip6
   inet4_bind_address 127.0.0.1
@@ -753,14 +1109,18 @@ listen {
 }]]></literallayout>
   </refsect1>
 
-  <refsect1 xml:id="bridge">
+  <refsect1 xml:id="bridge" condition="flashmq ≥ 1.7.0">
     <title>Bridge configuration</title>
     <para>
-       Bridges can be defined inside <literal>bridge { }</literal> blocks. A bridge is essentially just an outgoing connection to another server with loop-detection and retain flag relaying. It is not a form of clustering. Also note that one bridge is one connection, and because FlashMQ's threading model is that clients are serviced by one selected thread only, a bridge has the potential to saturate a thread, if it's heavily loaded. You could work around that by defining multiple bridges to the same server, for various topic paths. A future version of FlashMQ will likely improve upon this.
+      Bridges can be defined inside <literal>bridge { }</literal> blocks. A bridge is essentially just an outgoing connection to another server with loop-detection and retain flag relaying. It is not a form of clustering, although with careful design, it can be deployed to achieve some sort of load balancing. Note that normally (unless <option>connection_count</option> is set) one bridge is one connection, and because FlashMQ's threading model is that clients are serviced by one selected thread only, a bridge has the potential to saturate a thread, if it's heavily loaded. You can improve that with <option>connection_count</option>.
+    </para>
+
+    <para>
+      Bridges are dynamically created, removed or changed upon config reload. When a bridge configuration changes, it will disconnect and reconnect.
     </para>
 
     <variablelist>
-      <varlistentry xml:id="bridge__address">
+      <varlistentry xml:id="bridge__address" condition="flashmq ≥ 1.7.0">
         <term><option>address</option> <replaceable>address</replaceable></term>
         <listitem>
           <para>
@@ -769,7 +1129,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__port">
+      <varlistentry xml:id="bridge__port" condition="flashmq ≥ 1.7.0">
         <term><option>port</option> <replaceable>number</replaceable></term>
         <listitem>
           <para>
@@ -778,7 +1138,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__inet_protocol">
+      <varlistentry xml:id="bridge__inet_protocol" condition="flashmq ≥ 1.7.0">
         <term><option>inet_protocol</option> <replaceable>ip4_ip6/ip4/ip6</replaceable></term>
         <listitem>
           <para>
@@ -787,7 +1147,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__tls">
+      <varlistentry xml:id="bridge__tls" condition="flashmq ≥ 1.7.0">
         <term><option>tls</option> <replaceable>off/on/unverified</replaceable></term>
         <listitem>
           <para>
@@ -796,7 +1156,37 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__ca_file">
+      <varlistentry xml:id="bridge__minimum_tls_version" condition="flashmq ≥ 1.20.0">
+        <term><option>minimum_tls_version</option> <replaceable>tlsv1.1</replaceable>|<replaceable>tlsv1.2</replaceable>|<replaceable>tlsv1.3</replaceable></term>
+        <listitem>
+          <para>
+            Set minimum supported TLS version the bridge will negotiate with the other side. Note that setting this value low many not actually enable that protocol version if OpenSSL won't support it (anymore).
+          </para>
+          <para>
+            Default: <replaceable>tlsv1.1</replaceable>
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="bridge__fullchain">
+        <term><option>fullchain</option> <replaceable>/foobar/bridge.crt</replaceable></term>
+        <listitem>
+          <para>
+            With TLS enabled, specifying a chain makes the bridge connection authenticate to the remote broker using a public certificate, and also requires the <option>privkey</option> to be set.
+          </para>
+        </listitem>
+      </varlistentry>
+      
+      <varlistentry xml:id="bridge__privkey">
+        <term><option>privkey</option> <replaceable>/foobar/bridge.key</replaceable></term>
+        <listitem>
+          <para>
+            With TLS enabled, specifying a private key makes the bridge connection to remote broker use that key, and also requires the <option>fullchain</option> to be set.
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="bridge__ca_file" condition="flashmq ≥ 1.7.0">
         <term><option>ca_file</option> <replaceable>path</replaceable></term>
         <listitem>
           <para>
@@ -805,7 +1195,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__ca_dir">
+      <varlistentry xml:id="bridge__ca_dir" condition="flashmq ≥ 1.7.0">
         <term><option>ca_dir</option> <replaceable>path</replaceable></term>
         <listitem>
           <para>
@@ -814,8 +1204,8 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__protocol_version">
-        <term><option>protocol_version</option> <replaceable>mqtt3.1/mqtt3.1.1/mqtt5</replaceable></term>
+      <varlistentry xml:id="bridge__protocol_version" condition="flashmq ≥ 1.7.0">
+        <term><option>protocol_version</option> <replaceable>mqtt3.1</replaceable>|<replaceable>mqtt3.1.1</replaceable>|<replaceable>mqtt5</replaceable></term>
         <listitem>
           <para>
             Default: <literal>mqtt3.1.1</literal>
@@ -823,8 +1213,8 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__bridge_protocol_bit">
-        <term><option>bridge_protocol_bit</option> <replaceable>true/false</replaceable></term>
+      <varlistentry xml:id="bridge__bridge_protocol_bit" condition="flashmq ≥ 1.7.0">
+        <term><option>bridge_protocol_bit</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             An unofficial standard is to set the most significant bit of the protocol version byte to 1 to signal the connection is a bridge. This allows the other side to alter its behavior slightly. However, this is not always supported, so you can disable this if you get disconnected for reporting an invalid protocol version.
@@ -838,7 +1228,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__keepalive">
+      <varlistentry xml:id="bridge__keepalive" condition="flashmq ≥ 1.7.0">
         <term><option>keepalive</option> <replaceable>seconds</replaceable></term>
         <listitem>
           <para>
@@ -850,11 +1240,11 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__clientid_prefix">
+      <varlistentry xml:id="bridge__clientid_prefix" condition="flashmq ≥ 1.7.0">
         <term><option>clientid_prefix</option> <replaceable>prefix</replaceable></term>
         <listitem>
           <para>
-            The prefix of the randomly generated client ID. Client IDs cannot be explicitely set for security reasons. See <link xlink:href="https://www.flashmq.org/2022/11/26/understanding-clean-session-and-clean-start/">Understanding clean session and clean start</link>.
+            The prefix of the randomly generated client ID. Client IDs cannot be explicitely set for security reasons. See <link xlink:href="https://www.flashmq.org/2022/11/26/understanding-clean-session-and-clean-start/"><citetitle pubwork="webpage">Understanding clean session and clean start</citetitle></link>.
           </para>
           <para>
             Default: <literal>fmqbridge</literal>
@@ -862,7 +1252,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__publish">
+      <varlistentry xml:id="bridge__publish" condition="flashmq ≥ 1.7.0">
         <term><option>publish</option> <replaceable>filter</replaceable> <replaceable>qos</replaceable></term>
         <listitem>
           <para>
@@ -877,7 +1267,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__subscribe">
+      <varlistentry xml:id="bridge__subscribe" condition="flashmq ≥ 1.7.0">
         <term><option>subscribe</option> <replaceable>filter</replaceable> <replaceable>qos</replaceable></term>
         <listitem>
           <para>
@@ -892,7 +1282,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__local_username">
+      <varlistentry xml:id="bridge__local_username" condition="flashmq ≥ 1.7.0">
         <term><option>local_username</option> <replaceable>username</replaceable></term>
         <listitem>
           <para>
@@ -901,7 +1291,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__remote_username">
+      <varlistentry xml:id="bridge__remote_username" condition="flashmq ≥ 1.7.0">
         <term><option>remote_username</option> <replaceable>username</replaceable></term>
         <listitem>
           <para>
@@ -910,7 +1300,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__remote_password">
+      <varlistentry xml:id="bridge__remote_password" condition="flashmq ≥ 1.7.0">
         <term><option>remote_password</option> <replaceable>password</replaceable></term>
         <listitem>
           <para>
@@ -919,8 +1309,8 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__remote_clean_start">
-        <term><option>remote_clean_start</option> <replaceable>true/false</replaceable></term>
+      <varlistentry xml:id="bridge__remote_clean_start" condition="flashmq ≥ 1.7.0">
+        <term><option>remote_clean_start</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
             In MQTT3, this means 'clean session', meaning the remote server removes any existing session with the same ID on (re)connect, and destroys it immediately on disconnect. If you want reuseable sessions that survive disconnects, set this to false. If you also want to pick up remote sessions on FlashMQ restart, set <option>use_saved_clientid</option> to true.
@@ -937,14 +1327,14 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__local_clean_start">
-        <term><option>local_clean_start</option> <replaceable>true/false</replaceable></term>
+      <varlistentry xml:id="bridge__local_clean_start" condition="flashmq ≥ 1.7.0">
+        <term><option>local_clean_start</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
               In MQTT3 mode, this means 'clean session' and means the session is removed upon disconnect. If you want to reuse sessions on reconnect, set this to false. Any new start of FlashMQ will give you a new client ID so will always be a fresh session, except if you set <option>use_saved_clientid</option>.
           </para>
           <para>
-            In MQTT5 mode, this has no effect. If you want the session to be removed immediately on disconnect, use <option>local_session_expiry_interval</option> to 0.
+            In MQTT5 mode, this only has effect on start, where any existing local session is removed if found. If you want the session to be removed immediately on disconnect, use <option>local_session_expiry_interval</option> to 0.
           </para>
           <para>
             Also see <link xlink:href="https://www.flashmq.org/2022/11/26/understanding-clean-session-and-clean-start/">understanding clean session and clean start</link>.
@@ -955,7 +1345,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__remote_session_expiry_interval">
+      <varlistentry xml:id="bridge__remote_session_expiry_interval" condition="flashmq ≥ 1.7.0">
         <term><option>remote_session_expiry_interval</option> <replaceable>seconds</replaceable></term>
         <listitem>
           <para>
@@ -967,7 +1357,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__local_session_expiry_interval">
+      <varlistentry xml:id="bridge__local_session_expiry_interval" condition="flashmq ≥ 1.7.0">
         <term><option>local_session_expiry_interval</option> <replaceable>seconds</replaceable></term>
         <listitem>
           <para>
@@ -979,8 +1369,8 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__remote_retain_available">
-        <term><option>remote_retain_available</option> <replaceable>true/false</replaceable></term>
+      <varlistentry xml:id="bridge__remote_retain_available" condition="flashmq ≥ 1.7.0">
+        <term><option>remote_retain_available</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
               MQTT5 allows a server to tell a client it doesn't support retained messages, or has it disabled. When using MQTT3, use this option to achieve the same.
@@ -994,8 +1384,8 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__use_saved_clientid">
-        <term><option>use_saved_clientid</option> <replaceable>true/false</replaceable></term>
+      <varlistentry xml:id="bridge__use_saved_clientid" condition="flashmq ≥ 1.7.0">
+        <term><option>use_saved_clientid</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
         <listitem>
           <para>
               When you want your bridges to resume local and remote sessions after restart, set this to true and set <option>remote_clean_start</option>, <option>local_clean_start</option>, <option>remote_session_expiry_interval</option> and <option>local_session_expiry_interval</option> accordingly. It only has effect when you have set a <option>storage_dir</option>.
@@ -1012,7 +1402,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__max_outgoing_topic_aliases">
+      <varlistentry xml:id="bridge__max_outgoing_topic_aliases" condition="flashmq ≥ 1.7.0">
         <term><option>max_outgoing_topic_aliases</option> <replaceable>amount</replaceable></term>
         <listitem>
           <para>
@@ -1024,7 +1414,7 @@ listen {
         </listitem>
       </varlistentry>
 
-      <varlistentry xml:id="bridge__max_incoming_topic_aliases">
+      <varlistentry xml:id="bridge__max_incoming_topic_aliases" condition="flashmq ≥ 1.7.0">
         <term><option>max_incoming_topic_aliases</option> <replaceable>amount</replaceable></term>
         <listitem>
           <para>
@@ -1036,13 +1426,106 @@ listen {
         </listitem>
       </varlistentry>
 
+      <varlistentry xml:id="bridge__tcp_nodelay" condition="flashmq ≥ 1.13.0">
+        <term><option>tcp_nodelay</option> <replaceable>true</replaceable>|<replaceable>false</replaceable></term>
+        <listitem>
+          <para>
+            <option>tcp_nodelay</option> will cause the <literal>TCP_NODELAY</literal> option to be set for the client socket that is used to connect to the other end of the bridge.
+          </para>
+          <para>
+            See the documentation for the <link xlink:href="#tcp_nodelay"><option>tcp_nodelay</option></link> <emphasis>listener</emphasis> parameter for further elaboration.
+          </para>
+          <para>
+            Default: <replaceable>false</replaceable>
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="bridge__local_prefix" condition="flashmq ≥ 1.19.0">
+        <term><option>local_prefix</option> <replaceable>prefix</replaceable></term>
+        <listitem>
+          <para>
+            Prefixes can be used to remap topics to and from the other end of the bridge. This makes it possible to insert a topic tree into the topic tree on another server, like a shared one.
+          </para>
+
+          <para>
+            When a message comes in, the <option>remote_prefix</option> is stripped from the topic, and the <option>local_prefix</option> is added. The resulting topic is used for authorization 'write' checking.
+          </para>
+
+          <para>
+            When a message goes out, the opposite happens: the <option>local_prefix</option> is stripped and the <option>remote_prefix</option> is added. However, this time, the original topic is used for authorization 'read' checking.
+          </para>
+
+          <para>
+            The prefixes aren't applied to the <option>subscribe</option> and <option>publish</option> bridge options. You'll have to include the prefix in the subscriptions you configure. This is so that you can have multiple subscriptions to the other end, and only have the prefix applied to the relevant one(s). Messages that come in and go out that don't match the prefixes, are sent and received unchanged.
+          </para>
+
+          <para>
+            The prefixes removal isn't done to topics that match the prefix exactly. This is to avoid <literal>one/two/three/</literal> (which has a legal empty string as last subtopic), becoming an empty string (which is illegal).
+          </para>
+
+          <para>
+            If you define a prefix, they are required to end with a <literal>/</literal>. It's valid to have only a local or remote prefix.
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="bridge__prefixes" condition="flashmq ≥ 1.19.0">
+        <term><option>remote_prefix</option> <replaceable>prefix</replaceable></term>
+        <listitem>
+          <para>
+              See <link xlink:href="#bridge__local_prefix"><option>local_prefix</option></link>.
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="bridge__connection_count" condition="flashmq ≥ 1.22.0">
+        <term><option>connection_count</option> <replaceable>number</replaceable>|<replaceable>auto</replaceable></term>
+        <listitem>
+          <para>
+            Normally a bridge has one TCP connection to the other side. This means that dealing with bridge traffic is limited to one thread, which also applies to the remote side if that is also FlashMQ. With this option, you can make a bridge have multiple connections, and share the traffic load over them using MQTT5 'shared subscriptions'.
+          </para>
+          <para>
+            When you specify a <option>publish</option> or <option>subscribe</option> path of <literal>one/two/three</literal>, the topic is adjusted to <literal>$share/RANDOM/one/two/three</literal> to create a shared subscription so that load is balanced. With FlashMQ, load balancing is especially important for the side processing publishes (because each received publish packet means subscribers have to be looked up, auth checked, etc).
+          </para>
+          <para>
+            The <option>shared_subscription_targeting</option> mode is automatically set to <literal>sender_hash</literal>. This is required to ensure sequential message relaying (to retain ordering), and it's also better in plugin code when messages from one source are kept to one thread, as it would be under normal circumstances.
+          </para>
+          <para>
+            If FlashMQ is also on the receiving end of these load balanced connections, it uses an extra feature to group clients of one bridge together to enhance loop detection. Normally MQTT5 supports the 'no-local' subscription option for that, but the standard states that is not allowed for shared subscriptions. FlashMQ uses 'user properties' to communicate the group they belong to, so that we can still do this kind of loop detection. This allows you to specify overlapping paths in the <option>subscribe</option> and <option>publish</option> options of a bridge. Note that both ends should use FlashMQ version 1.22.0 or higher.
+          </para>
+          <para>
+            When the target server indeed is also FlashMQ, it may be smart to create a dedicated listener, for several reasons. One is that incoming connections are given to threads in a sequential order per listener, this ensures the best spread over worker threads. It also allows you to set <option>overload_mode</option>, <option>max_buffer_size</option> and posssibly <option>only_allow_from</option> and <option>deny_from</option> differently for that listener.
+          </para>
+          <para>
+              You can specify an amount of connections, or <literal>auto</literal> for one connection per CPU. FlashMQs load is mostly on the receiver of messages, so <literal>auto</literal> will likely be a good choice if most of your message load from the other side is incoming, vs outgoing. Otherwise it's best matched to the other side's number of CPUs.
+          </para>
+          <para>
+            Default: <replaceable>1</replaceable>
+          </para>
+        </listitem>
+      </varlistentry>
+
+      <varlistentry xml:id="bridge__max_buffer_size" condition="flashmq ≥ 1.22.0">
+        <term><option>max_buffer_size</option> <replaceable>number</replaceable></term>
+        <listitem>
+          <para>
+            Override the <option>client_max_write_buffer_size</option> for this bridge. When <option>connection_count</option> is used, this size applies to each connection individually.
+          </para>
+          <para>
+            Bridges typically have more traffic than single clients, in which case it makes sense to increase this.
+          </para>
+        </listitem>
+      </varlistentry>
+
+
     </variablelist>
   </refsect1>
 
-  <refsect1 xml:id="example_bridge">
+  <refsect1 xml:id="example_bridge" condition="flashmq ≥ 1.7.0">
     <title>Example bridge</title>
 
-    <literallayout class="monospaced"><![CDATA[bridge {
+    <literallayout language="flashmq.conf" class="monospaced"><![CDATA[bridge {
     address demo.flashmq.org
     publish send/this
     subscribe receive/this
@@ -1076,8 +1559,10 @@ listen {
       </simplelist>
     </para>
     <para>
-      <link xlink:href="https://www.flashmq.org/">www.flashmq.org</link>
+      <link xlink:href="https://www.flashmq.org/">https://www.flashmq.org/</link>
     </para>
   </refsect1>
+
+  <xi:include href="refentry.colophon.dbk5"/>
 </refentry>
 <!-- vim: set expandtab ft=xml shiftwidth=2 tabstop=2: -->

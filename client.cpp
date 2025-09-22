@@ -15,18 +15,36 @@ See LICENSE for license details.
 #include <iostream>
 #include <cassert>
 #include <chrono>
+#include <netinet/tcp.h>
 
 #include "logger.h"
 #include "utils.h"
 #include "threadglobals.h"
 #include "subscriptionstore.h"
-#include "mainapp.h"
 #include "exceptions.h"
+#include "settings.h"
+#include "threaddata.h"
+#include "globals.h"
+#include "http.h"
 
 StowedClientRegistrationData::StowedClientRegistrationData(bool clean_start, uint16_t clientReceiveMax, uint32_t sessionExpiryInterval) :
     clean_start(clean_start),
     clientReceiveMax(clientReceiveMax),
     sessionExpiryInterval(sessionExpiryInterval)
+{
+
+}
+
+AsyncAuthResult::AsyncAuthResult(AuthResult result, const std::string authMethod, const std::string &authData) :
+    result(result),
+    authMethod(authMethod),
+    authData(authData)
+{
+
+}
+
+Client::WriteBuf::WriteBuf(size_t size) :
+    buf(size)
 {
 
 }
@@ -42,39 +60,40 @@ StowedClientRegistrationData::StowedClientRegistrationData(bool clean_start, uin
  * @param settings The client is constructed in the main thread, so we need to use its settings copy
  * @param fuzzMode
  */
-Client::Client(int fd, std::shared_ptr<ThreadData> threadData, SSL *ssl, bool websocket, bool haproxy, struct sockaddr *addr, const Settings &settings, bool fuzzMode) :
+Client::Client(
+        ClientType type, int fd, std::shared_ptr<ThreadData> threadData, FmqSsl &&ssl, ConnectionProtocol connectionProtocol,
+        bool haproxy, const struct sockaddr *addr, const Settings &settings, bool fuzzMode) :
     fd(fd),
     fuzzMode(fuzzMode),
     maxOutgoingPacketSize(settings.maxPacketSize),
     maxIncomingPacketSize(settings.maxPacketSize),
+    maxQos(settings.maxQos),
+    mqtt3QoSExceedAction(settings.mqtt3QoSExceedAction),
     maxIncomingTopicAliasValue(settings.maxIncomingTopicAliasValue), // Retaining snapshot of current setting, to not confuse clients when the setting changes.
-    ioWrapper(ssl, websocket, settings.clientInitialBufferSize, this),
+    ioWrapper(std::move(ssl), connectionProtocol, settings.clientInitialBufferSize, this),
     readbuf(settings.clientInitialBufferSize),
     writebuf(settings.clientInitialBufferSize),
-    epoll_fd(threadData ? threadData->epollfd : 0),
-    threadData(threadData)
+    clientType(type),
+    epoll_fd(threadData ? threadData->getEpollFd() : 0),
+    threadData(threadData),
+    addr(addr)
 {
     ioWrapper.setHaProxy(haproxy);
 
     int flags = fcntl(fd, F_GETFL);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
-    if (addr)
-        memcpy(&this->addr, addr, sizeof(struct sockaddr_in6));
-    else
-        memset(&this->addr, 0, sizeof(struct sockaddr_in6));
-
-    this->address = sockaddrToString(this->getAddr());
-
     const std::string haproxy_s = haproxy ? "/HAProxy" : "";
     const std::string ssl_s = ssl ? "/SSL" : "/Non-SSL";
-    const std::string websocket_s = websocket ? "/Websocket" : "";
+    const std::string websocket_s = connectionProtocol == ConnectionProtocol::WebsocketMqtt ? "/Websocket" : "";
 
     transportStr = formatString("TCP%s%s%s", haproxy_s.c_str(), websocket_s.c_str(), ssl_s.c_str());
 
     // Avoid giving this log line for dummy clients.
-    if (addr)
-        logger->logf(LOG_NOTICE, "Accepting connection from: %s", repr_endpoint().c_str());
+    if (addr && clientType != ClientType::LocalBridge)
+    {
+        logger->log(LOG_NOTICE) << "Accepting connection from: " << repr_endpoint();
+    }
 }
 
 Client::~Client()
@@ -91,16 +110,19 @@ Client::~Client()
     std::shared_ptr<ThreadData> td = this->threadData.lock();
 
     if (td)
-        td->queueClientDisconnectActions(authenticated, this->getClientId(), std::move(willPublish), std::move(session), std::move(bridgeState));
+    {
+        td->queueClientDisconnectActions(
+                    authenticated, this->getClientId(), std::move(willPublish), std::move(session),
+                    std::move(bridgeState), disconnectReason);
+    }
 
     assert(!session);
     assert(!willPublish);
 
-    if (fd > 0) // this check is essentially for testing, when working with a dummy fd.
+    if (fd.get() > 0) // this check is essentially for testing, when working with a dummy fd.
     {
-        if (epoll_ctl(this->epoll_fd, EPOLL_CTL_DEL, fd, NULL) != 0)
-            logger->logf(LOG_ERR, "Removing fd %d of client '%s' from epoll produced error: %s", fd, repr().c_str(), strerror(errno));
-        close(fd);
+        if (epoll_ctl(this->epoll_fd, EPOLL_CTL_DEL, fd.get(), NULL) != 0)
+            logger->logf(LOG_ERR, "Removing fd %d of client '%s' from epoll produced error: %s", fd.get(), repr().c_str(), strerror(errno));
     }
 }
 
@@ -121,10 +143,13 @@ bool Client::needsHaProxyParsing() const
 
 HaProxyConnectionType Client::readHaProxyData()
 {
-    struct sockaddr* addr = reinterpret_cast<struct sockaddr*>(&this->addr);
-    HaProxyConnectionType result = this->ioWrapper.readHaProxyData(this->fd, addr);
-    this->address = sockaddrToString(this->getAddr());
-    return result;
+    auto result = this->ioWrapper.readHaProxyData(this->fd.get());
+    const std::optional<FMQSockaddr> &new_sock_addr = std::get<std::optional<FMQSockaddr>>(result);
+
+    if (new_sock_addr)
+        addr = new_sock_addr.value();
+
+    return std::get<HaProxyConnectionType>(result);
 }
 
 bool Client::getSslReadWantsWrite() const
@@ -147,7 +172,7 @@ void Client::setProtocolVersion(ProtocolVersion version)
     this->protocolVersion = version;
 }
 
-void Client::connectToBridgeTarget(FMQSockaddr_in6 addr)
+void Client::connectToBridgeTarget(FMQSockaddr addr)
 {
     this->lastActivity = std::chrono::steady_clock::now();
 
@@ -158,8 +183,14 @@ void Client::connectToBridgeTarget(FMQSockaddr_in6 addr)
 
     this->outgoingConnection = true;
 
+    if (bridge->c.tcpNoDelay)
+    {
+        int tcp_nodelay_optval = 1;
+        check<std::runtime_error>(setsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &tcp_nodelay_optval, sizeof(tcp_nodelay_optval)));
+    }
+
     addr.setPort(bridge->c.port);
-    int rc = connect(fd, addr.getSockaddr(), addr.getSize());
+    int rc = connect(fd.get(), addr.getSockaddr(), addr.getSize());
 
     if (rc < 0)
     {
@@ -167,11 +198,14 @@ void Client::connectToBridgeTarget(FMQSockaddr_in6 addr)
            logger->logf(LOG_ERR, "Client connect error: %s", strerror(errno));
         return;
     }
+    assert(rc == 0);
 
-    if (rc == 0)
-    {
-        setBridgeConnected();
-    }
+    setBridgeConnected();
+}
+
+void Client::setMaxBufSizeOverride(uint32_t val)
+{
+    this->maxBufSizeOverride = val;
 }
 
 void Client::startOrContinueSslHandshake()
@@ -180,28 +214,33 @@ void Client::startOrContinueSslHandshake()
 
     ioWrapper.startOrContinueSslHandshake();
 
-    if (this->outgoingConnection && !acceptedBefore && isSslAccepted())
-        writeLoginPacket();
+    if (!acceptedBefore && isSslAccepted())
+    {
+        ssl_version = ioWrapper.getSslVersion();
+
+        if (this->outgoingConnection)
+        {
+            writeLoginPacket();
+        }
+    }
 }
 
-// Causes future activity on the client to cause a disconnect.
-void Client::markAsDisconnecting()
+void Client::setDisconnectStage(DisconnectStage val)
 {
-    if (disconnecting)
+    if (val <= this->disconnectStage)
         return;
 
-    disconnecting = true;
+    this->disconnectStage = val;
 }
 
-// false means any kind of error we want to get rid of the client for.
-bool Client::readFdIntoBuffer()
+DisconnectStage Client::readFdIntoBuffer()
 {
-    if (disconnecting)
-        return false;
+    if (this->disconnectStage == DisconnectStage::Now)
+        return DisconnectStage::Now;
 
     IoWrapResult error = IoWrapResult::Success;
     int n = 0;
-    while (readbuf.freeSpace() > 0 && (n = ioWrapper.readWebsocketAndOrSsl(fd, readbuf.headPtr(), readbuf.maxWriteSize(), &error)) != 0)
+    while (readbuf.freeSpace() > 0 && (n = ioWrapper.readWebsocketAndOrSsl(fd.get(), readbuf.headPtr(), readbuf.maxWriteSize(), &error)) != 0)
     {
         if (n > 0)
         {
@@ -210,7 +249,7 @@ bool Client::readFdIntoBuffer()
 
         if (error == IoWrapResult::Interrupted)
             continue;
-        if (error == IoWrapResult::Wouldblock)
+        if (error == IoWrapResult::Wouldblock || error == IoWrapResult::Disconnected)
             break;
 
         // Make sure we either always have enough space for a next call of this method, or stop reading the fd.
@@ -218,12 +257,13 @@ bool Client::readFdIntoBuffer()
         {
             const Settings *settings = ThreadGlobals::getSettings();
             // I guess I should have just made a 'max buffer size' option, and not distinguish between read/write?
-            const uint32_t maxBufferSize = std::max<uint32_t>(this->maxIncomingPacketSize, settings->clientMaxWriteBufferSize);
+            const uint32_t maxBufSize = this->maxBufSizeOverride.value_or(settings->clientMaxWriteBufferSize);
+            const uint32_t maxBufOrBigPacketSize= std::max<uint32_t>(this->maxIncomingPacketSize, maxBufSize);
 
             // We always grow for another iteration when there are still decoded websocket/SSL bytes, because epoll doesn't tell us that buffer has data.
-            if (readbuf.getSize() * 2 <= maxBufferSize || error == IoWrapResult::WantRead || ioWrapper.hasProcessedBufferedBytesToRead())
+            if (readbuf.getCapacity() * 2 <= maxBufOrBigPacketSize || error == IoWrapResult::WantRead || ioWrapper.hasProcessedBufferedBytesToRead())
             {
-                readbuf.doubleSize();
+                readbuf.doubleCapacity();
             }
             else
             {
@@ -234,41 +274,27 @@ bool Client::readFdIntoBuffer()
     }
 
     if (error == IoWrapResult::Disconnected)
-    {
-        return false;
-    }
+        return DisconnectStage::Now;
 
     lastActivity = std::chrono::steady_clock::now();
-
-    return true;
+    return this->disconnectStage;
 }
 
 void Client::writeText(const std::string &text)
 {
-    assert(ioWrapper.isWebsocket());
+    assert(ioWrapper.getConnectionProtocol() == ConnectionProtocol::WebsocketMqtt || !authenticated );
     assert(ioWrapper.getWebsocketState() == WebsocketState::NotUpgraded);
 
-    // Not necessary, because at this point, no other threads write to this client, but including for clarity.
-    std::lock_guard<std::mutex> locker(writeBufMutex);
-
-    writebuf.ensureFreeSpace(text.size());
-    writebuf.write(text.c_str(), text.length());
-
-    setReadyForWriting(true);
+    auto write_buf_locked = writebuf.lock();
+    write_buf_locked->buf.writerange(text.begin(), text.end());
+    setReadyForWriting(true, write_buf_locked);
 }
 
 void Client::writePing()
 {
-    std::lock_guard<std::mutex> locker(writeBufMutex);
-
-    writebuf.ensureFreeSpace(2);
-
-    writebuf.headPtr()[0] = 0b11000000;
-    writebuf.advanceHead(1);
-    writebuf.headPtr()[0] = 0;
-    writebuf.advanceHead(1);
-
-    setReadyForWriting(true);
+    auto write_buf_locked = writebuf.lock();
+    write_buf_locked->buf.write(0b11000000, 0);
+    setReadyForWriting(true, write_buf_locked);
 }
 
 PacketDropReason Client::writeMqttPacket(const MqttPacket &packet)
@@ -285,36 +311,39 @@ PacketDropReason Client::writeMqttPacket(const MqttPacket &packet)
     const Settings *settings = ThreadGlobals::getSettings();
 
     // After introducing the client_max_write_buffer_size with low default, this makes it somewhat backwards compatible with the default big packet size.
-    const uint32_t growBufMaxTo = std::max<uint32_t>(settings->clientMaxWriteBufferSize, packetSize * 2);
+    const uint32_t maxBufSize = this->maxBufSizeOverride.value_or(settings->clientMaxWriteBufferSize);
+    const uint32_t growBufMaxTo = std::max<uint32_t>(maxBufSize, packetSize * 2);
 
-    std::lock_guard<std::mutex> locker(writeBufMutex);
+    auto write_buf_locked = writebuf.lock();
 
     // Grow as far as we can. We have to make room for one MQTT packet.
-    writebuf.ensureFreeSpace(packetSize, growBufMaxTo);
+    write_buf_locked->buf.ensureFreeSpace(packetSize, growBufMaxTo);
 
     // And drop a publish when it doesn't fit, even after resizing. This means we do allow pings. And
     // QoS packet are queued and limited elsewhere.
-    if (packet.packetType == PacketType::PUBLISH && packet.getQos() == 0 && packetSize > writebuf.freeSpace())
+    if (packet.packetType == PacketType::PUBLISH && packet.getQos() == 0 && packetSize > write_buf_locked->buf.freeSpace())
     {
         return PacketDropReason::BufferFull;
     }
 
-    packet.readIntoBuf(writebuf);
+    packet.readIntoBuf(write_buf_locked->buf);
 
     if (packet.packetType == PacketType::PUBLISH)
     {
-        ThreadData *td = ThreadGlobals::getThreadData();
+        ThreadData *td = ThreadGlobals::getThreadData().get();
         td->sentMessageCounter.inc();
     }
     else if (packet.packetType == PacketType::DISCONNECT)
-        setReadyForDisconnect();
+        setDisconnectStage(DisconnectStage::SendPendingAppData);
 
-    setReadyForWriting(true);
+    setReadyForWriting(true, write_buf_locked);
 
     return PacketDropReason::Success;
 }
 
-PacketDropReason Client::writeMqttPacketAndBlameThisClient(PublishCopyFactory &copyFactory, uint8_t max_qos, uint16_t packet_id, bool retain)
+PacketDropReason Client::writeMqttPacketAndBlameThisClient(
+    PublishCopyFactory &copyFactory, uint8_t max_qos, uint16_t packet_id, bool retain, uint32_t subscriptionIdentifier,
+    const std::optional<std::string> &topic_override)
 {
     uint16_t topic_alias = 0;
     uint16_t topic_alias_next = 0;
@@ -330,31 +359,35 @@ PacketDropReason Client::writeMqttPacketAndBlameThisClient(PublishCopyFactory &c
      * I'm not fully happy that by doing this, we'll be holding two mutexes at the same time: this one and the buffer
      * write mutex, but it's OK for now. They are never locked in opposite order, so deadlocks shouldn't happen.
      */
-    std::unique_lock<std::mutex> aliasMutexExtended;
+    MutexLocked<Client::OutgoingTopicAliases> locked_aliases_extended;
+
+    const std::string &topic = topic_override.value_or(copyFactory.getTopic());
 
     if (protocolVersion >= ProtocolVersion::Mqtt5 && this->maxOutgoingTopicAliasValue > 0)
     {
-        std::unique_lock<std::mutex> aliasMutex(outgoingTopicAliasMutex);
+        MutexLocked<Client::OutgoingTopicAliases> locked_aliases = outgoingTopicAliases.lock();
 
-        auto alias_pos = this->outgoingTopicAliases.find(copyFactory.getTopic());
+        auto alias_pos = locked_aliases->aliases.find(topic);
 
-        if (alias_pos != this->outgoingTopicAliases.end())
+        if (alias_pos != locked_aliases->aliases.end())
         {
             topic_alias = alias_pos->second;
             skip_topic = true;
         }
-        else if (this->curOutgoingTopicAlias < this->maxOutgoingTopicAliasValue)
+        else if (locked_aliases->cur_alias < this->maxOutgoingTopicAliasValue)
         {
-            topic_alias_next = this->curOutgoingTopicAlias + 1;
+            topic_alias_next = locked_aliases->cur_alias + 1;
             topic_alias = topic_alias_next;
 
-            aliasMutexExtended = std::move(aliasMutex);
+            locked_aliases_extended = std::move(locked_aliases);
         }
     }
 
-    MqttPacket *p = copyFactory.getOptimumPacket(max_qos, this->protocolVersion, topic_alias, skip_topic);
+    MqttPacket *p = copyFactory.getOptimumPacket(max_qos, this->protocolVersion, topic_alias, skip_topic, subscriptionIdentifier, topic_override);
 
     assert(static_cast<bool>(p->getQos()) == static_cast<bool>(max_qos));
+    assert(PublishCopyFactory::getPublishLayoutCompareKey(this->protocolVersion, p->getQos()) ==
+           PublishCopyFactory::getPublishLayoutCompareKey(p->getProtocolVersion(), p->getQos()));
 
     if (p->getQos() > 0)
     {
@@ -370,8 +403,8 @@ PacketDropReason Client::writeMqttPacketAndBlameThisClient(PublishCopyFactory &c
 
     if (dropReason == PacketDropReason::Success && topic_alias_next > 0)
     {
-        this->outgoingTopicAliases[copyFactory.getTopic()] = topic_alias_next;
-        this->curOutgoingTopicAlias = topic_alias_next;
+        locked_aliases_extended->aliases[topic] = topic_alias_next;
+        locked_aliases_extended->cur_alias = topic_alias_next;
     }
 
     return dropReason;
@@ -388,7 +421,7 @@ PacketDropReason Client::writeMqttPacketAndBlameThisClient(const MqttPacket &pac
     {
         std::shared_ptr<ThreadData> td = this->threadData.lock();
         if (td)
-            td->removeClientQueued(fd);
+            td->removeClientQueued(fd.get());
 
         return PacketDropReason::ClientError;
     }
@@ -397,16 +430,9 @@ PacketDropReason Client::writeMqttPacketAndBlameThisClient(const MqttPacket &pac
 // Ping responses are always the same, so hardcoding it for optimization.
 void Client::writePingResp()
 {
-    std::lock_guard<std::mutex> locker(writeBufMutex);
-
-    writebuf.ensureFreeSpace(2);
-
-    writebuf.headPtr()[0] = 0b11010000;
-    writebuf.advanceHead(1);
-    writebuf.headPtr()[0] = 0;
-    writebuf.advanceHead(1);
-
-    setReadyForWriting(true);
+    auto write_buf_locked = writebuf.lock();
+    write_buf_locked->buf.write(0b11010000, 0);
+    setReadyForWriting(true, write_buf_locked);
 }
 
 void Client::writeLoginPacket()
@@ -421,43 +447,33 @@ void Client::writeLoginPacket()
     connectInfo.password = config->c.remote_password;
     connectInfo.clean_start = config->c.remoteCleanStart;
     connectInfo.keepalive = config->c.keepalive;
+    connectInfo.sessionExpiryInterval = config->c.remoteSessionExpiryInterval;
+    connectInfo.maxIncomingTopicAliasValue = config->c.maxIncomingTopicAliases;
     connectInfo.bridgeProtocolBit = config->c.bridgeProtocolBit;
-
-    if (config->c.remoteSessionExpiryInterval)
-    {
-        connectInfo.constructPropertyBuilder();
-        connectInfo.propertyBuilder->writeSessionExpiry(config->c.remoteSessionExpiryInterval);
-    }
-
-    // We tell the other side they can send us topics with aliases, if set.
-    if (this->maxIncomingTopicAliasValue)
-    {
-        connectInfo.constructPropertyBuilder();
-        connectInfo.propertyBuilder->writeMaxTopicAliases(this->maxIncomingTopicAliasValue);
-    }
+    connectInfo.fmq_client_group_id = config->c.getFmqClientGroupId();
 
     MqttPacket pack(connectInfo);
     writeMqttPacket(pack);
 }
 
-bool Client::writeBufIntoFd()
+void Client::writeBufIntoFd()
 {
-    std::unique_lock<std::mutex> lock(writeBufMutex, std::try_to_lock);
-    if (!lock.owns_lock())
-        return true;
+    auto write_buf_locked = writebuf.lock(std::try_to_lock);
+    if (!write_buf_locked.get_lock().owns_lock())
+        return;
 
     // We can abort the write; the client is about to be removed anyway.
-    if (disconnecting)
-        return false;
+    if (this->disconnectStage == DisconnectStage::Now)
+        return;
 
     IoWrapResult error = IoWrapResult::Success;
     int n;
-    while (writebuf.usedBytes() > 0 || ioWrapper.hasPendingWrite())
+    while (write_buf_locked->buf.usedBytes() > 0 || ioWrapper.hasPendingWrite())
     {
-        n = ioWrapper.writeWebsocketAndOrSsl(fd, writebuf.tailPtr(), writebuf.maxReadSize(), &error);
+        n = ioWrapper.writeWebsocketAndOrSsl(fd.get(), write_buf_locked->buf.tailPtr(), write_buf_locked->buf.maxReadSize(), &error);
 
         if (n > 0)
-            writebuf.advanceTail(n);
+            write_buf_locked->buf.advanceTail(n);
 
         if (error == IoWrapResult::Interrupted)
             continue;
@@ -465,30 +481,58 @@ bool Client::writeBufIntoFd()
             break;
     }
 
-    setReadyForWriting(writebuf.usedBytes() > 0 || ioWrapper.hasPendingWrite() || error == IoWrapResult::Wouldblock);
+    const bool data_pending = write_buf_locked->buf.usedBytes() > 0 || ioWrapper.hasPendingWrite() || error == IoWrapResult::Wouldblock;
 
-    return true;
+    if (this->disconnectStage == DisconnectStage::SendPendingAppData && !data_pending)
+    {
+        this->disconnectStage = DisconnectStage::Now;
+    }
+
+    setReadyForWriting(data_pending, write_buf_locked);
 }
 
-const sockaddr *Client::getAddr() const
+const FMQSockaddr &Client::getAddr() const
 {
-    return reinterpret_cast<const struct sockaddr*>(&this->addr);
+    return this->addr;
 }
 
 std::string Client::repr()
 {
-    const std::string bridge = isBridge() ? "Bridge " : "";
+    std::string bridge;
 
-    std::string s = formatString("[%sClientID='%s', username='%s', fd=%d, keepalive=%ds, transport='%s', address='%s', prot=%s, clean=%d]",
-                                 bridge.c_str(), clientid.c_str(), username.c_str(), fd, keepalive, this->transportStr.c_str(), this->address.c_str(),
-                                 protocolVersionString(protocolVersion).c_str(), this->clean_start);
+    if (clientType == ClientType::Mqtt3DefactoBridge)
+        bridge = "Mqtt3Bridge ";
+    else if (clientType == ClientType::LocalBridge)
+        bridge = "LocalBridge ";
+
+    std::string transport(this->transportStr);
+
+    if (!ssl_version.empty())
+    {
+        transport = transport + " (" + ssl_version + ")";
+    }
+
+    std::string fmq_client_group_id_part;
+
+    if (this->fmq_client_group_id)
+    {
+        fmq_client_group_id_part.append("fmq_client_group_id='");
+        fmq_client_group_id_part.append(this->fmq_client_group_id.value());
+        fmq_client_group_id_part.append("', ");
+    }
+
+    std::string s = formatString(
+        "[%sClientID='%s', %susername='%s', fd=%d, keepalive=%ds, transport='%s', address='%s', prot=%s, clean=%d]",
+        bridge.c_str(), clientid.c_str(), fmq_client_group_id_part.c_str(), username.c_str(), fd.get(), keepalive,
+        transport.c_str(), this->addr.getText().c_str(), protocolVersionString(protocolVersion).c_str(), this->clean_start);
+
     return s;
 }
 
 std::string Client::repr_endpoint()
 {
     std::string s = formatString("address='%s', transport='%s', fd=%d",
-                                 this->address.c_str(), this->transportStr.c_str(), fd);
+                                 this->addr.getText().c_str(), this->transportStr.c_str(), fd.get());
     return s;
 }
 
@@ -526,12 +570,11 @@ void Client::resetBuffersIfEligible()
     const Settings *settings = ThreadGlobals::getSettings();
     const size_t initialBufferSize = settings->clientInitialBufferSize;
 
-    readbuf.resetSizeIfEligable(initialBufferSize);
+    readbuf.resetCapacityIfEligable(initialBufferSize);
     ioWrapper.resetBuffersIfEligible();
 
-    // Write buffers are written to from other threads, and this resetting takes place from the Client's own thread, so we need to lock.
-    std::lock_guard<std::mutex> locker(writeBufMutex);
-    writebuf.resetSizeIfEligable(initialBufferSize);
+    auto write_buf_locked = writebuf.lock();
+    write_buf_locked->buf.resetCapacityIfEligable(initialBufferSize);
 }
 
 void Client::setTopicAlias(const uint16_t alias_id, const std::string &topic)
@@ -587,38 +630,9 @@ void Client::sendOrQueueWill()
     if (!this->willPublish)
         return;
 
-    std::shared_ptr<SubscriptionStore> store = MainApp::getMainApp()->getSubscriptionStore();
-    store->queueWillMessage(willPublish, clientid, session);
+    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
+    store->queueOrSendWillMessage(willPublish, session);
     this->willPublish.reset();
-}
-
-/**
- * @brief Client::serverInitiatedDisconnect queues a disconnect packet and when the last bytes are written, the thread loop will disconnect it.
- * @param reason is an MQTT5 reason code.
- *
- * There is a chance that an client's TCP buffers are full (when the client is gone, for example) and epoll will not report the
- * fd as EPOLLOUT, which means the disconnect will not happen. It will then be up to the keep-alive mechanism to kick the client out.
- *
- * Sending clients disconnect packets is only supported by MQTT >= 5, so in case of MQTT3, just close the connection.
- */
-void Client::serverInitiatedDisconnect(ReasonCodes reason)
-{
-    setDisconnectReason("Server initiating disconnect with reason: " + reasonCodeToString(reason));
-
-    if (this->protocolVersion >= ProtocolVersion::Mqtt5)
-    {
-        setReadyForDisconnect();
-        Disconnect d(ProtocolVersion::Mqtt5, reason);
-        writeMqttPacket(d);
-    }
-    else
-    {
-        markAsDisconnecting();
-
-        std::shared_ptr<ThreadData> td = this->threadData.lock();
-        if (td)
-            td->removeClientQueued(fd);
-    }
 }
 
 /**
@@ -664,7 +678,6 @@ void Client::sendConnackSuccess()
     }
 
     ConnAck &connAck = *this->stagedConnack.get();
-    setAuthenticated(true);
     MqttPacket response(connAck);
     writeMqttPacket(response);
     logger->logf(LOG_NOTICE, "Client '%s' logged in successfully", repr().c_str());
@@ -676,7 +689,7 @@ void Client::sendConnackDeny(ReasonCodes reason)
     ConnAck connDeny(protocolVersion, reason, false);
     MqttPacket response(connDeny);
     setDisconnectReason("Access denied");
-    setReadyForDisconnect();
+    setDisconnectStage(DisconnectStage::SendPendingAppData);
     writeMqttPacket(response);
     logger->logf(LOG_NOTICE, "User '%s' access denied", username.c_str());
 }
@@ -713,16 +726,17 @@ void Client::setBridgeState(std::shared_ptr<BridgeState> bridgeState)
 {
     this->bridgeState = bridgeState;
     this->outgoingConnection = true;
-    setBridge(true);
+    this->clientType = ClientType::LocalBridge;
 
     if (bridgeState)
     {
         this->protocolVersion = bridgeState->c.protocolVersion;
-        this->address = bridgeState->c.address;
         this->clean_start = bridgeState->c.localCleanStart;
         this->clientid = bridgeState->c.getClientid();
+        this->fmq_client_group_id = bridgeState->c.getFmqClientGroupId();
         this->username = bridgeState->c.local_username.value_or(std::string());
         this->keepalive = bridgeState->c.keepalive;
+        this->addr.setAddressName(bridgeState->c.address);
 
         // Not setting maxOutgoingTopicAliasValue, because that must remain 0 until the other side says (in the connack) we can uses aliases.
         this->maxIncomingTopicAliasValue = bridgeState->c.maxIncomingTopicAliases;
@@ -767,14 +781,14 @@ bool Client::getOutgoingConnectionEstablished() const
     return this->outgoingConnectionEstablished;
 }
 
-void Client::setBridge(bool val)
+void Client::setClientType(ClientType val)
 {
-    this->bridge = val;
+    this->clientType = val;
 
     if (!session)
         return;
 
-    session->setBridge(val);
+    session->setClientType(val);
 }
 
 #ifndef NDEBUG
@@ -787,8 +801,13 @@ void Client::setFakeUpgraded()
 }
 #endif
 
-// Call this from a place you know the writeBufMutex is locked, or we're still only doing SSL accept.
 void Client::setReadyForWriting(bool val)
+{
+    auto write_buf_locked = writebuf.lock();
+    setReadyForWriting(val, write_buf_locked);
+}
+
+void Client::setReadyForWriting(bool val, MutexLocked<WriteBuf> &writebuf)
 {
 #ifndef NDEBUG
     if (fuzzMode)
@@ -796,27 +815,27 @@ void Client::setReadyForWriting(bool val)
 #endif
 
 #ifdef TESTING
-    if (fd == 0)
+    if (fd.get() == 0)
         return;
 #endif
 
-    if (disconnecting)
+    if (this->disconnectStage == DisconnectStage::Now)
         return;
 
     if (ioWrapper.getSslReadWantsWrite())
         val = true;
 
     // This looks a bit like a race condition, but all calls to this method should be under lock of writeBufMutex, so it should be OK.
-    if (val == this->readyForWriting)
+    if (val == writebuf->readyForWriting)
         return;
 
-    readyForWriting = val;
+    writebuf->readyForWriting = val;
 
     struct epoll_event ev;
     memset(&ev, 0, sizeof (struct epoll_event));
-    ev.data.fd = fd;
-    ev.events = readyForReading*EPOLLIN | readyForWriting*EPOLLOUT;
-    check<std::runtime_error>(epoll_ctl(this->epoll_fd, EPOLL_CTL_MOD, fd, &ev));
+    ev.data.fd = fd.get();
+    ev.events = readyForReading*EPOLLIN | val*EPOLLOUT;
+    check<std::runtime_error>(epoll_ctl(this->epoll_fd, EPOLL_CTL_MOD, fd.get(), &ev));
 }
 
 void Client::setReadyForReading(bool val)
@@ -827,11 +846,11 @@ void Client::setReadyForReading(bool val)
 #endif
 
 #ifdef TESTING
-    if (fd == 0)
+    if (fd.get() == 0)
         return;
 #endif
 
-    if (disconnecting)
+    if (this->disconnectStage == DisconnectStage::Now)
         return;
 
     // This looks a bit like a race condition, but all calls to this method are from a threads's event loop, so we should be OK.
@@ -842,14 +861,12 @@ void Client::setReadyForReading(bool val)
 
     struct epoll_event ev;
     memset(&ev, 0, sizeof (struct epoll_event));
-    ev.data.fd = fd;
+    ev.data.fd = fd.get();
 
     {
-        // Because setReadyForWriting is always called onder writeBufMutex, this prevents readiness race conditions.
-        std::lock_guard<std::mutex> locker(writeBufMutex);
-
-        ev.events = readyForReading*EPOLLIN | readyForWriting*EPOLLOUT;
-        check<std::runtime_error>(epoll_ctl(this->epoll_fd, EPOLL_CTL_MOD, fd, &ev));
+        auto write_buf_locked = writebuf.lock();
+        ev.events = readyForReading*EPOLLIN | write_buf_locked->readyForWriting*EPOLLOUT;
+        check<std::runtime_error>(epoll_ctl(this->epoll_fd, EPOLL_CTL_MOD, fd.get(), &ev));
     }
 }
 
@@ -857,35 +874,58 @@ void Client::setAddr(const std::string &address)
 {
     const Settings *settings = ThreadGlobals::getSettings();
 
-    if (!settings->matchAddrWithSetRealIpFrom(&this->addr))
+    if (!settings->matchAddrWithSetRealIpFrom(this->addr.getSockaddr()))
         return;
 
-    bool success = false;
+    addr.setAddress(address);
+}
 
+bool Client::tryAcmeRedirect()
+{
+    if (authenticated)
+        return false;
+
+    if (isSsl())
+        return false;
+
+    if (getConnectionProtocol() == ConnectionProtocol::AcmeOnly && !acmeRedirectUrl)
+        throw std::runtime_error("ACME-only client has no redirect URL.");
+
+    if (!acmeRedirectUrl)
+        return false;
+
+    std::optional<HttpRequest> req = parseHttpHeader(readbuf);
+
+    if (!req)
+        return false;
+
+    if (!req.value())
+        return false;
+
+    const HttpRequest::Data &d = req.value().value();
+
+    if (startsWith(d.request, "/.well-known/acme-challenge/"))
     {
-        struct sockaddr_in *a = reinterpret_cast<struct sockaddr_in*>(&this->addr);
-        success = inet_pton(AF_INET, address.c_str(), &a->sin_addr) > 0;
-        if (success)
-        {
-            a->sin_port = 0;
-            a->sin_family = AF_INET;
-        }
+        respondWithRedirectURL(d.request);
+        return true;
     }
 
-    if (!success)
-    {
-        success = inet_pton(AF_INET6, address.c_str(), &this->addr.sin6_addr) > 0;
-        if (success)
-        {
-            this->addr.sin6_port = 0;
-            this->addr.sin6_family = AF_INET6;
-        }
-    }
+    return false;
+}
 
-    if (success)
-    {
-        this->address = sockaddrToString(this->getAddr());
-    }
+void Client::respondWithRedirectURL(const std::string &request)
+{
+    if (!acmeRedirectUrl)
+        throw std::runtime_error("Trying to redirect ACME without URL defined.");
+
+    std::string redirected_request = *acmeRedirectUrl;
+    rtrim(redirected_request, '/');
+    redirected_request.append(request);
+
+    std::string response = generateRedirect(redirected_request);
+    writeText(response);
+    setDisconnectReason("Redirecting ACME request");
+    setDisconnectStage(DisconnectStage::SendPendingAppData);
 }
 
 void Client::bufferToMqttPackets(std::vector<MqttPacket> &packetQueueIn, std::shared_ptr<Client> &sender)
@@ -894,19 +934,23 @@ void Client::bufferToMqttPackets(std::vector<MqttPacket> &packetQueueIn, std::sh
     setReadyForReading(readbuf.freeSpace() > 0);
 }
 
-void Client::setClientProperties(ProtocolVersion protocolVersion, const std::string &clientId, const std::string username, bool connectPacketSeen, uint16_t keepalive)
+void Client::setClientProperties(
+    ProtocolVersion protocolVersion, const std::string &clientId, const std::optional<std::string> &fmq_client_group_id, const std::string username,
+    bool connectPacketSeen, uint16_t keepalive)
 {
     const Settings *settings = ThreadGlobals::getSettings();
 
-    setClientProperties(protocolVersion, clientId, username, connectPacketSeen, keepalive, settings->maxPacketSize, 0);
+    setClientProperties(protocolVersion, clientId, fmq_client_group_id, username, connectPacketSeen, keepalive, settings->maxPacketSize, 0);
 }
 
 
-void Client::setClientProperties(ProtocolVersion protocolVersion, const std::string &clientId, const std::string username, bool connectPacketSeen, uint16_t keepalive,
-                                 uint32_t maxOutgoingPacketSize, uint16_t maxOutgoingTopicAliasValue)
+void Client::setClientProperties(
+    ProtocolVersion protocolVersion, const std::string &clientId, const std::optional<std::string> &fmq_client_group_id, const std::string username,
+    bool connectPacketSeen, uint16_t keepalive, uint32_t maxOutgoingPacketSize, uint16_t maxOutgoingTopicAliasValue)
 {
     this->protocolVersion = protocolVersion;
     this->clientid = clientId;
+    this->fmq_client_group_id = fmq_client_group_id;
     this->username = username;
     this->connectPacketSeen = connectPacketSeen;
     this->keepalive = keepalive;
@@ -938,23 +982,31 @@ void Client::setWillFromStaged()
     this->willPublish = std::move(stagedWillPublish);
 }
 
-void Client::assignSession(std::shared_ptr<Session> &session)
+void Client::assignSession(const std::shared_ptr<Session> &session)
 {
     this->session = session;
 }
 
 std::shared_ptr<Session> Client::getSession()
 {
-    return this->session;
-}
+    if (!this->session)
+        throw std::runtime_error("Client has no session in getSession(). It was probably meant to be discarded.");
 
-void Client::resetSession()
-{
-    this->session.reset();
+    return this->session;
 }
 
 void Client::setDisconnectReason(const std::string &reason)
 {
+#ifndef TESTING // Because of testing trickery, we can't assert this in testing.
+#ifndef NDEBUG
+    auto td = this->threadData.lock();
+    if (td)
+    {
+        assert(pthread_self() == td->thread_id);
+    }
+#endif
+#endif
+
     if (!this->disconnectReason.empty())
         this->disconnectReason += ", ";
     this->disconnectReason.append(reason);
@@ -970,14 +1022,14 @@ void Client::setDisconnectReason(const std::string &reason)
  */
 std::chrono::seconds Client::getSecondsTillKeepAliveAction() const
 {
+    if (isOutgoingConnection())
+        return std::chrono::seconds(this->keepalive);
+
     if (!this->authenticated)
         return std::chrono::seconds(30);
 
     if (this->keepalive == 0)
         return std::chrono::seconds(0);
-
-    if (isOutgoingConnection())
-        return std::chrono::seconds(this->keepalive);
 
     const uint32_t timeOfSilenceMeansKill = this->keepalive + (this->keepalive / 2) + 2;
     std::chrono::time_point<std::chrono::steady_clock> killTime = this->lastActivity + std::chrono::seconds(timeOfSilenceMeansKill);
@@ -990,6 +1042,22 @@ std::chrono::seconds Client::getSecondsTillKeepAliveAction() const
         return std::chrono::seconds(5);
 
     return secondsTillKillTime;
+}
+
+const std::optional<std::string> &Client::getLocalPrefix() const
+{
+    if (!this->session)
+        throw std::runtime_error("Client has no session in getSession(). It was probably meant to be discarded.");
+
+    return session->getLocalPrefix();
+}
+
+const std::optional<std::string> &Client::getRemotePrefix() const
+{
+    if (!this->session)
+        throw std::runtime_error("Client has no session in getSession(). It was probably meant to be discarded.");
+
+    return session->getRemotePrefix();
 }
 
 void Client::clearWill()
@@ -1071,3 +1139,55 @@ AllowListenerAnonymous Client::getAllowAnonymousOverride() const
 {
     return allowAnonymousOverride;
 }
+
+void Client::setAcmeRedirect(const std::optional<std::string> &url)
+{
+    if (url)
+        this->acmeRedirectUrl = std::make_unique<std::string>(url.value());
+}
+
+void Client::addPacketToAfterAsyncQueue(MqttPacket &&p)
+{
+    if (!packetQueueAfterAsync)
+        packetQueueAfterAsync = std::make_unique<std::vector<MqttPacket>>();
+
+    if (packetQueueAfterAsync->size() > 64)
+        throw ProtocolError("Client sending too many packets without waiting for CONNACK. This is likely an abuser", ReasonCodes::ImplementationSpecificError);
+
+    packetQueueAfterAsync->push_back(std::move(p));
+}
+
+void Client::handleAfterAsyncQueue(std::shared_ptr<Client> &sender)
+{
+    if (!this->asyncAuthenticating)
+        return;
+
+    this->asyncAuthenticating = false;
+
+    if (!this->packetQueueAfterAsync)
+        return;
+
+    std::unique_ptr<std::vector<MqttPacket>> packets = std::move(this->packetQueueAfterAsync);
+    this->packetQueueAfterAsync.reset();
+
+    for (MqttPacket &p : *packets)
+    {
+        p.handle(sender);
+    }
+}
+
+void Client::setAsyncAuthResult(const AsyncAuthResult &v)
+{
+    this->asyncAuthResult = std::make_unique<AsyncAuthResult>(v);
+    setReadyForWriting(true);
+}
+
+std::unique_ptr<AsyncAuthResult> Client::stealAsyncAuthResult()
+{
+    std::unique_ptr<AsyncAuthResult> r(std::move(this->asyncAuthResult));
+    this->asyncAuthResult.reset();
+    return r;
+}
+
+
+

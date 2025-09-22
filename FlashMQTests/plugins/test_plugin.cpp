@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstring>
 #include <stdexcept>
+#include <optional>
 
 #include "../../flashmq_plugin.h"
 #include "test_plugin.h"
@@ -118,7 +119,7 @@ AuthResult flashmq_plugin_login_check(void *thread_data, const std::string &clie
     (void)userProperties;
     (void)client;
 
-    if (username == "async")
+    if (username.find("async") == 0)
     {
         TestPluginData *p = static_cast<TestPluginData*>(thread_data);
         p->c = client;
@@ -140,13 +141,19 @@ AuthResult flashmq_plugin_login_check(void *thread_data, const std::string &clie
 
     if (username == "getaddress")
     {
+        struct sockaddr_storage addr_mem;
+        struct sockaddr *addr = reinterpret_cast<sockaddr*>(&addr_mem);
+        socklen_t addrlen = sizeof(addr_mem);
+
         std::string text;
-        FlashMQSockAddr addr;
-        flashmq_get_client_address(client, &text, &addr);
+        flashmq_get_client_address_v4(client, &text, addr, &addrlen);
+
+        sockaddr sockaddr_after;
+        std::memcpy(&sockaddr_after, addr, std::min<socklen_t>(addrlen, sizeof(sockaddr)));
 
         flashmq_publish_message("getaddresstest/address", 0, false, text);
 
-        if (addr.getAddr()->sa_family == AF_INET)
+        if (sockaddr_after.sa_family == AF_INET)
         {
             flashmq_publish_message("getaddresstest/family", 0, false, "AF_INET");
         }
@@ -179,8 +186,10 @@ AuthResult flashmq_plugin_login_check(void *thread_data, const std::string &clie
 }
 
 AuthResult flashmq_plugin_acl_check(void *thread_data, const AclAccess access, const std::string &clientid, const std::string &username,
-                                    const std::string &topic, const std::vector<std::string> &subtopics, std::string_view payload,
-                                    const uint8_t qos, const bool retain, const std::vector<std::pair<std::string, std::string>> *userProperties)
+                                    const std::string &topic, const std::vector<std::string> &subtopics, const std::string &shareName,
+                                    std::string_view payload, const uint8_t qos, const bool retain,
+                                    const std::optional<std::string> &correlationData, const std::optional<std::string> &responseTopic,
+                                    const std::vector<std::pair<std::string, std::string>> *userProperties)
 {
     (void)thread_data;
     (void)access;
@@ -189,7 +198,10 @@ AuthResult flashmq_plugin_acl_check(void *thread_data, const AclAccess access, c
     (void)subtopics;
     (void)qos;
     (void)retain;
+    (void)correlationData;
+    (void)responseTopic;
     (void)userProperties;
+    (void)shareName;
 
     if (clientid == "return_error")
         return AuthResult::error;
@@ -209,10 +221,18 @@ AuthResult flashmq_plugin_acl_check(void *thread_data, const AclAccess access, c
         return AuthResult::acl_denied;
 
     if (topic == "removeclient" || topic == "removeclientandsession")
-        flashmq_plugin_remove_client(clientid, topic == "removeclientandsession", ServerDisconnectReasons::NormalDisconnect);
+    {
+        std::weak_ptr<Session> ses;
+        flashmq_get_session_pointer(clientid, username, ses);
+        flashmq_plugin_remove_client_v4(ses, topic == "removeclientandsession", ServerDisconnectReasons::NormalDisconnect);
+    }
 
     if (clientid == "unsubscribe" && access == AclAccess::write)
-        flashmq_plugin_remove_subscription(clientid, topic);
+    {
+        std::weak_ptr<Session> session;
+        flashmq_get_session_pointer(clientid, username, session);
+        flashmq_plugin_remove_subscription_v4(session, topic);
+    }
 
     if (clientid == "generate_publish")
     {
@@ -221,6 +241,11 @@ AuthResult flashmq_plugin_acl_check(void *thread_data, const AclAccess access, c
         const std::string topic = "generated/topic";
         const std::string payload = "money";
         flashmq_publish_message(topic, 0, false, payload);
+    }
+
+    if ((access == AclAccess::read || access == AclAccess::write) && topic == "test_user_property")
+    {
+        assert(userProperties);
     }
 
     return AuthResult::success;
@@ -272,13 +297,16 @@ AuthResult flashmq_plugin_extended_auth(void *thread_data, const std::string &cl
 }
 
 bool flashmq_plugin_alter_publish(void *thread_data, const std::string &clientid, std::string &topic, const std::vector<std::string> &subtopics, std::string_view payload,
-                                  uint8_t &qos, bool &retain, std::vector<std::pair<std::string, std::string>> *userProperties)
+                                  uint8_t &qos, bool &retain, const std::optional<std::string> &correlationData, const std::optional<std::string> &responseTopic,
+                                  std::vector<std::pair<std::string, std::string>> *userProperties)
 {
     (void)thread_data;
     (void)clientid;
     (void)subtopics;
     (void)qos;
     (void)retain;
+    (void)correlationData;
+    (void)responseTopic;
     (void)userProperties;
 
     TestPluginData *p = static_cast<TestPluginData*>(thread_data);

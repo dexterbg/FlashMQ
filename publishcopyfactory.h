@@ -13,7 +13,9 @@ See LICENSE for license details.
 
 #include <vector>
 #include <unordered_map>
+#include <optional>
 
+#include "mqttpacket.h"
 #include "forward_declarations.h"
 #include "types.h"
 
@@ -30,30 +32,30 @@ class PublishCopyFactory
 {
     MqttPacket *packet = nullptr;
     Publish *publish = nullptr;
-    std::unique_ptr<MqttPacket> oneShotPacket;
+    std::optional<MqttPacket> oneShotPacket;
     const uint8_t orgQos;
     const bool orgRetain = false;
-    std::unordered_map<uint8_t, std::unique_ptr<MqttPacket>> constructedPacketCache;
-    size_t sharedSubscriptionHashKey;
+    std::unordered_map<uint8_t, std::optional<MqttPacket>> constructedPacketCache;
 public:
     PublishCopyFactory(MqttPacket *packet);
     PublishCopyFactory(Publish *publish);
     PublishCopyFactory(const PublishCopyFactory &other) = delete;
     PublishCopyFactory(PublishCopyFactory &&other) = delete;
 
-    MqttPacket *getOptimumPacket(const uint8_t max_qos, const ProtocolVersion protocolVersion, uint16_t topic_alias, bool skip_topic);
+    MqttPacket *getOptimumPacket(
+        const uint8_t max_qos, const ProtocolVersion protocolVersion, uint16_t topic_alias, bool skip_topic, uint32_t subscriptionIdentifier,
+        const std::optional<std::string> &topic_override);
     uint8_t getEffectiveQos(uint8_t max_qos) const;
     bool getEffectiveRetain(bool retainAsPublished) const;
     const std::string &getTopic() const;
     const std::vector<std::string> &getSubtopics();
     std::string_view getPayload() const;
     bool getRetain() const;
-    Publish getNewPublish(uint8_t new_max_qos, bool retainAsPublished) const;
-    std::shared_ptr<Client> getSender();
+    Publish getNewPublish(uint8_t new_max_qos, bool retainAsPublished, uint32_t subscriptionIdentifier) const;
     const std::vector<std::pair<std::string, std::string>> *getUserProperties() const;
-    void setSharedSubscriptionHashKey(size_t hash);
-    size_t getSharedSubscriptionHashKey() const { return sharedSubscriptionHashKey; }
-
+    const std::optional<std::string> &getCorrelationData() const;
+    const std::optional<std::string> &getResponseTopic() const;
+    static int getPublishLayoutCompareKey(ProtocolVersion pv, uint8_t qos);
 };
 
 #endif // PUBLISHCOPYFACTORY_H

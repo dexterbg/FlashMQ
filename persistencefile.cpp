@@ -19,6 +19,7 @@ See LICENSE for license details.
 #include <stdio.h>
 #include <cstring>
 #include <libgen.h>
+#include <fstream>
 
 #include "utils.h"
 #include "logger.h"
@@ -238,6 +239,18 @@ void PersistenceFile::writeString(const std::string &s)
     writeCheck(s.c_str(), 1, s.size(), f);
 }
 
+void PersistenceFile::writeOptionalString(const std::optional<std::string> &s)
+{
+    if (!s)
+    {
+        writeUint8(0);
+        return;
+    }
+
+    writeUint8(1);
+    writeString(s.value());
+}
+
 int64_t PersistenceFile::readInt64(bool &eofFound)
 {
     if (readCheck(buf.data(), 1, 8, f) < 0)
@@ -295,6 +308,17 @@ std::string PersistenceFile::readString(bool &eofFound)
     return result;
 }
 
+std::optional<std::string> PersistenceFile::readOptionalString(bool &eofFound)
+{
+    uint8_t x = readUint8(eofFound);
+
+    if (!x)
+        return {};
+
+    std::optional<std::string> result = readString(eofFound);
+    return result;
+}
+
 /**
  * @brief RetainedMessagesDB::openWrite doesn't explicitely name a file version (v1, etc), because we always write the current definition.
  */
@@ -321,7 +345,7 @@ void PersistenceFile::openWrite(const std::string &versionString)
     writeCheck(buf.data(), 1, HASH_SIZE, f);
 }
 
-void PersistenceFile::openRead()
+void PersistenceFile::openRead(const std::string &expected_version_string)
 {
     if (openMode != FileMode::unknown)
         throw std::runtime_error("File is already open.");
@@ -339,7 +363,44 @@ void PersistenceFile::openRead()
     readCheck(buf.data(), 1, MAGIC_STRING_LENGH, f);
     detectedVersionString = std::string(buf.data(), strlen(buf.data()));
 
+    // In case people want to downgrade, the old file is still there.
+    if (detectedVersionString != expected_version_string)
+    {
+        const std::string copy_file_path = filePath + "." + detectedVersionString;
+
+        try
+        {
+            const uint64_t file_size = getFileSize(filePath);
+            const uint64_t free_space = getFreeSpace(filePath);
+
+            if (free_space > file_size * 3)
+            {
+                logger->log(LOG_NOTICE) << "File version change detected. Copying '" << filePath << "' to '"
+                                        << copy_file_path << "' to support downgrading FlashMQ.";
+                std::ifstream  src(filePath, std::ios::binary);
+                std::ofstream  dst(copy_file_path, std::ios::binary);
+                src.exceptions(std::ifstream::failbit | std::ifstream::badbit);
+                dst.exceptions(std::ifstream::failbit | std::ifstream::badbit);
+                dst << src.rdbuf();
+            }
+            else
+            {
+                logger->log(LOG_NOTICE) << "File version change detected, but not copying '" << filePath << "' to '"
+                                        << copy_file_path << "' because disk space is running low.";
+            }
+        }
+        catch (std::exception &ex)
+        {
+            logger->log(LOG_ERROR) << "Backing up to '" << copy_file_path << "' failed.";
+        }
+    }
+
     fseek(f, TOTAL_HEADER_SIZE, SEEK_SET);
+}
+
+void PersistenceFile::dontSaveTmpFile()
+{
+    this->discard = true;
 }
 
 void PersistenceFile::closeFile()
@@ -349,7 +410,8 @@ void PersistenceFile::closeFile()
 
     if (openMode == FileMode::write)
     {
-        hashFile();
+        if (!discard)
+            hashFile();
 
         if (fflush(f) != 0)
         {
@@ -374,12 +436,19 @@ void PersistenceFile::closeFile()
 
     if (openMode == FileMode::write && !filePathTemp.empty() && ! filePath.empty())
     {
-        if (rename(filePathTemp.c_str(), filePath.c_str()) < 0)
-            throw std::runtime_error(formatString("Saving '%s' failed: rename of temp file to target failed with: %s", filePath.c_str(), strerror(errno)));
+        if (discard)
+        {
+            unlink(filePathTemp.c_str());
+        }
+        else
+        {
+            if (rename(filePathTemp.c_str(), filePath.c_str()) < 0)
+                throw std::runtime_error(formatString("Saving '%s' failed: rename of temp file to target failed with: %s", filePath.c_str(), strerror(errno)));
 
-        int dir_fd = open(this->dirPath.c_str(), O_RDONLY);
-        fsync(dir_fd);
-        close(dir_fd);
+            int dir_fd = open(this->dirPath.c_str(), O_RDONLY);
+            fsync(dir_fd);
+            close(dir_fd);
+        }
     }
 }
 

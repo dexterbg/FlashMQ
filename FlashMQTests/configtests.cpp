@@ -2,6 +2,7 @@
 #include "testhelpers.h"
 #include "conffiletemp.h"
 #include "exceptions.h"
+#include "settings.h"
 
 void MainTests::test_loading_second_value()
 {
@@ -19,10 +20,12 @@ void MainTests::test_loading_second_value()
 
         Settings settings = parser.getSettings();
 
-        std::shared_ptr<BridgeConfig> bridge = settings.stealBridges().front();
+        std::list<BridgeConfig> bridges = settings.stealBridges();
+        FMQ_VERIFY(!bridges.empty());
+        BridgeConfig &bridge = bridges.front();
 
-        FMQ_COMPARE(bridge->publishes[0].topic, "send/this");
-        FMQ_COMPARE(bridge->publishes[0].qos, (uint8_t)1);
+        FMQ_COMPARE(bridge.publishes[0].topic, "send/this");
+        FMQ_COMPARE(bridge.publishes[0].qos, (uint8_t)1);
     }
 
     /* this is expecte to fail because "address" doesn't take a second value */
@@ -116,4 +119,108 @@ void MainTests::test_parsing_numbers()
             /* Good! This is where we want to end up in */
         }
     }
+}
+
+void MainTests::testStringDistances()
+{
+    FMQ_COMPARE(distanceBetweenStrings("", ""), (unsigned int)0);
+    FMQ_COMPARE(distanceBetweenStrings("dog", ""), (unsigned int)3);
+    FMQ_COMPARE(distanceBetweenStrings("", "dog"), (unsigned int)3);
+    FMQ_COMPARE(distanceBetweenStrings("dog", "horse"), (unsigned int)4);
+    FMQ_COMPARE(distanceBetweenStrings("horse", "dog"), (unsigned int)4);
+    FMQ_COMPARE(distanceBetweenStrings("industry", "interest"), (unsigned int)6);
+    FMQ_COMPARE(distanceBetweenStrings("kitten", "sitting"), (unsigned int)3);
+    FMQ_COMPARE(distanceBetweenStrings("uninformed", "uniformed"), (unsigned int)1);
+}
+
+void MainTests::testConfigSuggestion()
+{
+    // User made a small typo: 'session' instead of 'sessions'
+    {
+        ConfFileTemp config;
+        config.writeLine("expire_session_after_seconds 180");
+        config.closeFile();
+
+        ConfigFileParser parser(config.getFilePath());
+
+        try
+        {
+            parser.loadFile(false);
+            FMQ_FAIL("The parser is too liberal");
+        }
+        catch (ConfigFileException &ex)
+        {
+            FMQ_COMPARE(ex.what(), "Config key 'expire_session_after_seconds' is not valid (here). Did you mean: expire_sessions_after_seconds ?");
+        }
+    }
+
+    // User entered gibberish. Let's not suggest gibberish back
+    {
+        ConfFileTemp config;
+        config.writeLine("foobarbaz 180");
+        config.closeFile();
+
+        ConfigFileParser parser(config.getFilePath());
+
+        try
+        {
+            parser.loadFile(false);
+            FMQ_FAIL("The parser is too liberal");
+        }
+        catch (ConfigFileException &ex)
+        {
+            FMQ_COMPARE(ex.what(), "Config key 'foobarbaz' is not valid (here).");
+        }
+    }
+}
+
+void MainTests::testFlags()
+{
+    Flags<PersistenceDataToSave> flags;
+
+    FMQ_VERIFY(flags.hasNone());
+
+    flags.setAll();
+
+    FMQ_VERIFY(flags.hasAll());
+
+    flags.clearFlag(PersistenceDataToSave::BridgeInfo);
+
+    FMQ_VERIFY(flags.hasFlagSet(PersistenceDataToSave::SessionsAndSubscriptions));
+    FMQ_VERIFY(flags.hasFlagSet(PersistenceDataToSave::RetainedMessages));
+    FMQ_VERIFY(!flags.hasFlagSet(PersistenceDataToSave::BridgeInfo));
+
+    flags.clearFlag(PersistenceDataToSave::RetainedMessages);
+
+    FMQ_VERIFY(flags.hasFlagSet(PersistenceDataToSave::SessionsAndSubscriptions));
+    FMQ_VERIFY(!flags.hasFlagSet(PersistenceDataToSave::RetainedMessages));
+    FMQ_VERIFY(!flags.hasFlagSet(PersistenceDataToSave::BridgeInfo));
+
+    flags.clearFlag(PersistenceDataToSave::SessionsAndSubscriptions);
+
+    FMQ_VERIFY(!flags.hasFlagSet(PersistenceDataToSave::SessionsAndSubscriptions));
+    FMQ_VERIFY(!flags.hasFlagSet(PersistenceDataToSave::RetainedMessages));
+    FMQ_VERIFY(!flags.hasFlagSet(PersistenceDataToSave::BridgeInfo));
+
+    flags.setFlag(PersistenceDataToSave::SessionsAndSubscriptions);
+
+    FMQ_VERIFY(flags.hasFlagSet(PersistenceDataToSave::SessionsAndSubscriptions));
+    FMQ_VERIFY(!flags.hasFlagSet(PersistenceDataToSave::RetainedMessages));
+    FMQ_VERIFY(!flags.hasFlagSet(PersistenceDataToSave::BridgeInfo));
+
+    flags.setFlag(PersistenceDataToSave::RetainedMessages);
+
+    FMQ_VERIFY(flags.hasFlagSet(PersistenceDataToSave::SessionsAndSubscriptions));
+    FMQ_VERIFY(flags.hasFlagSet(PersistenceDataToSave::RetainedMessages));
+    FMQ_VERIFY(!flags.hasFlagSet(PersistenceDataToSave::BridgeInfo));
+
+    flags.setFlag(PersistenceDataToSave::BridgeInfo);
+
+    FMQ_VERIFY(flags.hasFlagSet(PersistenceDataToSave::SessionsAndSubscriptions));
+    FMQ_VERIFY(flags.hasFlagSet(PersistenceDataToSave::RetainedMessages));
+    FMQ_VERIFY(flags.hasFlagSet(PersistenceDataToSave::BridgeInfo));
+
+    flags.clearAll();
+
+    FMQ_VERIFY(flags.hasNone());
 }

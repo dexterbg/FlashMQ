@@ -16,6 +16,8 @@ See LICENSE for license details.
 #include <fstream>
 #include <regex>
 #include <sys/stat.h>
+#include <optional>
+#include <sys/sysinfo.h>
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -23,6 +25,7 @@ See LICENSE for license details.
 #include "exceptions.h"
 #include "utils.h"
 #include "globber.h"
+#include "globals.h"
 
 /**
  * @brief Like std::stoi, but demands that the entire value is consumed
@@ -47,10 +50,10 @@ int full_stoi(const std::string &key, const std::string &value)
  * @param value the string to parse
  * @return the parsed unsigned long
  **/
-unsigned long full_stoul(const std::string &key, const std::string &value)
+unsigned long full_stoul(const std::string &key, const std::string &value, int base=10)
 {
     size_t ptr;
-    unsigned long newVal = std::stoul(value, &ptr);
+    unsigned long newVal = std::stoul(value, &ptr, base);
     if (ptr != value.length())
     {
         throw ConfigFileException(formatString("%s's value of '%s' can't be parsed to a number", key.c_str(), value.c_str()));
@@ -58,22 +61,30 @@ unsigned long full_stoul(const std::string &key, const std::string &value)
     return newVal;
 }
 
-void ConfigFileParser::testCorrectNumberOfValues(const std::string &key, size_t expected_values, const std::smatch &matches)
+void ConfigFileParser::testCorrectNumberOfValues(const std::string &key, size_t expected_values, const std::vector<std::string> &values)
 {
-    if (!matches.ready())
+    if (values.size() != expected_values)
     {
-        throw std::runtime_error("It appears the programmer made a mistake: please provide a ready() smatch object");
-    }
-    size_t encountered_values = matches.size() - 2; // 0 = full line, 1 = key, 2 = first value, 3 = second value etc.
-    if (encountered_values != expected_values)
-    {
-        const std::string &rest = matches[expected_values + 2];
-        if (!rest.empty())
+        std::ostringstream oss;
+        oss << "Option " << key << " expected " << expected_values << ", got " << values.size() << " arguments";
+
+        if (values.size() > expected_values)
         {
-            std::ostringstream oss;
-            oss << "Option " << key << " expected " << expected_values << ", got " << encountered_values << " arguments (" << rest << " ...)";
-            throw ConfigFileException(oss.str());
+            oss << ". Superflous ones: ";
+
+            for (size_t i = expected_values; i < values.size(); i++)
+            {
+                const std::string &rest = values.at(i);
+                oss << rest;
+
+                if (i + 1 >= values.size())
+                    oss << ".";
+                else
+                    oss << ", ";
+            }
         }
+
+        throw ConfigFileException(oss.str());
     }
 }
 
@@ -93,6 +104,15 @@ bool ConfigFileParser::testKeyValidity(const std::string &key, const std::string
     {
         std::ostringstream oss;
         oss << "Config key '" << key << "' is not valid (here).";
+
+        auto alternative = findCloseStringMatch(validKeys.begin(), validKeys.end(), key);
+
+        if (alternative != validKeys.end())
+        {
+            // The space before the question mark is to make copying using mouse-double-click possible.
+            oss << " Did you mean: " << *alternative << " ?";
+        }
+
         throw ConfigFileException(oss.str());
     }
 
@@ -180,6 +200,8 @@ ConfigFileParser::ConfigFileParser(const std::string &path) :
     validKeys.insert("allow_unsafe_username_chars");
     validKeys.insert("client_initial_buffer_size");
     validKeys.insert("max_packet_size");
+    validKeys.insert("max_qos");
+    validKeys.insert("mqtt3_qos_exceed_action");
     validKeys.insert("log_debug");
     validKeys.insert("log_subscriptions");
     validKeys.insert("log_level");
@@ -196,6 +218,7 @@ ConfigFileParser::ConfigFileParser(const std::string &path) :
     validKeys.insert("retained_messages_mode");
     validKeys.insert("retained_messages_node_limit");
     validKeys.insert("expire_retained_messages_after_seconds");
+    validKeys.insert("retained_message_node_lifetime");
     validKeys.insert("expire_retained_messages_time_budget_ms");
     validKeys.insert("websocket_set_real_ip_from");
     validKeys.insert("shared_subscription_targeting");
@@ -208,6 +231,14 @@ ConfigFileParser::ConfigFileParser(const std::string &path) :
     validKeys.insert("minimum_wildcard_subscription_depth");
     validKeys.insert("wildcard_subscription_deny_mode");
     validKeys.insert("zero_byte_username_is_anonymous");
+    validKeys.insert("overload_mode");
+    validKeys.insert("max_event_loop_drift");
+    validKeys.insert("set_retained_message_defer_timeout");
+    validKeys.insert("set_retained_message_defer_timeout_spread");
+    validKeys.insert("save_state_interval");
+    validKeys.insert("subscription_node_lifetime");
+    validKeys.insert("subscription_identifiers_enabled");
+    validKeys.insert("persistence_data_to_save");
 
     validListenKeys.insert("port");
     validListenKeys.insert("protocol");
@@ -216,11 +247,25 @@ ConfigFileParser::ConfigFileParser(const std::string &path) :
     validListenKeys.insert("inet_protocol");
     validListenKeys.insert("inet4_bind_address");
     validListenKeys.insert("inet6_bind_address");
+    validListenKeys.insert("unix_socket_path");
+    validListenKeys.insert("unix_socket_user");
+    validListenKeys.insert("unix_socket_group");
+    validListenKeys.insert("unix_socket_mode");
     validListenKeys.insert("haproxy");
     validListenKeys.insert("client_verification_ca_file");
     validListenKeys.insert("client_verification_ca_dir");
     validListenKeys.insert("client_verification_still_do_authn");
     validListenKeys.insert("allow_anonymous");
+    validListenKeys.insert("tcp_nodelay");
+    validListenKeys.insert("minimum_tls_version");
+    validListenKeys.insert("overload_mode");
+    validListenKeys.insert("acme_redirect_url");
+    validListenKeys.insert("drop_on_absent_certificate");
+    validListenKeys.insert("max_buffer_size");
+    validListenKeys.insert("max_qos");
+    validListenKeys.insert("mqtt3_qos_exceed_action");
+    validListenKeys.insert("only_allow_from");
+    validListenKeys.insert("deny_from");
 
     validBridgeKeys.insert("local_username");
     validBridgeKeys.insert("remote_username");
@@ -236,6 +281,8 @@ ConfigFileParser::ConfigFileParser(const std::string &path) :
     validBridgeKeys.insert("use_saved_clientid");
     validBridgeKeys.insert("inet_protocol");
     validBridgeKeys.insert("address");
+    validBridgeKeys.insert("fullchain");
+    validBridgeKeys.insert("privkey");
     validBridgeKeys.insert("ca_file");
     validBridgeKeys.insert("ca_dir");
     validBridgeKeys.insert("port");
@@ -245,6 +292,12 @@ ConfigFileParser::ConfigFileParser(const std::string &path) :
     validBridgeKeys.insert("keepalive");
     validBridgeKeys.insert("max_outgoing_topic_aliases");
     validBridgeKeys.insert("max_incoming_topic_aliases");
+    validBridgeKeys.insert("tcp_nodelay");
+    validBridgeKeys.insert("local_prefix");
+    validBridgeKeys.insert("remote_prefix");
+    validBridgeKeys.insert("minimum_tls_version");
+    validBridgeKeys.insert("connection_count");
+    validBridgeKeys.insert("max_buffer_size");
 }
 
 std::list<std::string> ConfigFileParser::readFileRecursively(const std::string &path) const
@@ -369,8 +422,11 @@ void ConfigFileParser::loadFile(bool test)
 
     ConfigParseLevel curParseLevel = ConfigParseLevel::Root;
     std::shared_ptr<Listener> curListener;
-    std::shared_ptr<BridgeConfig> curBridge;
+    std::optional<BridgeConfig> curBridge;
+    std::list<BridgeConfig> preMultipliedBridges;
     Settings tmpSettings;
+
+    const std::set<std::string> blockNames {"listen", "bridge"};
 
     // Then once we know the config file is valid, process it.
     for (std::string &line : lines)
@@ -380,19 +436,29 @@ void ConfigFileParser::loadFile(bool test)
         if (std::regex_match(line, matches, block_regex_start))
         {
             const std::string &key = matches[1].str();
-            if (key == "listen")
+            if (testKeyValidity(key, "listen", blockNames))
             {
                 curParseLevel = ConfigParseLevel::Listen;
                 curListener = std::make_shared<Listener>();
             }
-            else if (key == "bridge")
+            else if (testKeyValidity(key, "bridge", blockNames))
             {
                 curParseLevel = ConfigParseLevel::Bridge;
-                curBridge = std::make_unique<BridgeConfig>();
+                curBridge = std::make_optional<BridgeConfig>();
             }
             else
             {
-                throw ConfigFileException(formatString("'%s' is not a valid block.", key.c_str()));
+                std::ostringstream oss;
+                oss << "'" << key << "' is not a valid block.";
+
+                auto alt = findCloseStringMatch(blockNames.begin(), blockNames.end(), key);
+
+                if (alt != blockNames.end())
+                {
+                    oss << " Did you mean: " << *alt << " ?";
+                }
+
+                throw ConfigFileException(oss.str());
             }
 
             continue;
@@ -402,14 +468,26 @@ void ConfigFileParser::loadFile(bool test)
             if (curParseLevel == ConfigParseLevel::Listen)
             {
                 curListener->isValid();
-                tmpSettings.listeners.push_back(curListener);
+
+                if (curListener->dropListener())
+                {
+                    if (test)
+                    {
+                        Logger::getInstance()->log(LOG_NOTICE)
+                            << "Approved missing certificates: dropping " << curListener->getProtocolName()
+                            << " listener, port " << curListener->port;
+                    }
+                }
+                else
+                {
+                    tmpSettings.listeners.push_back(curListener);
+                }
                 curListener.reset();
             }
             else if (curParseLevel == ConfigParseLevel::Bridge)
             {
                 curBridge->isValid();
-
-                tmpSettings.bridges.push_back(std::move(curBridge));
+                preMultipliedBridges.push_back(std::move(curBridge.value()));
             }
 
             curParseLevel = ConfigParseLevel::Root;
@@ -419,7 +497,9 @@ void ConfigFileParser::loadFile(bool test)
         std::regex_match(line, matches, key_value_regex);
 
         std::string key = matches[1].str();
-        const std::string value = matches[2].str();
+        const std::string value_unparsed = matches[2].str();
+        const std::vector<std::string> values = parseValuesWithOptionalQuoting<ConfigFileException>(value_unparsed);
+        const std::string &value = values.at(0);
         size_t number_of_expected_values = 1; // Most lines only accept 1 argument, a select few 2.
         std::string valueTrimmed = value;
         trim(valueTrimmed);
@@ -430,9 +510,15 @@ void ConfigFileParser::loadFile(bool test)
             {
                 if (testKeyValidity(key, "protocol", validListenKeys))
                 {
-                    if (value != "mqtt" && value != "websockets")
+                    if (value != "mqtt" && value != "websockets" && value != "acme")
                         throw ConfigFileException(formatString("Protocol '%s' is not a valid listener protocol", value.c_str()));
-                    curListener->websocket = value == "websockets";
+
+                    if (value == "mqtt")
+                        curListener->connectionProtocol = ConnectionProtocol::Mqtt;
+                    else if (value == "websockets")
+                        curListener->connectionProtocol = ConnectionProtocol::WebsocketMqtt;
+                    else if (value == "acme")
+                        curListener->connectionProtocol = ConnectionProtocol::AcmeOnly;
                 }
                 else if (testKeyValidity(key, "port", validListenKeys))
                 {
@@ -440,12 +526,10 @@ void ConfigFileParser::loadFile(bool test)
                 }
                 else if (testKeyValidity(key, "fullchain", validListenKeys))
                 {
-                    checkFileExistsAndReadable("SSL fullchain", value, 1024*1024);
                     curListener->sslFullchain = value;
                 }
                 if (testKeyValidity(key, "privkey", validListenKeys))
                 {
-                    checkFileExistsAndReadable("SSL privkey", value, 1024*1024);
                     curListener->sslPrivkey = value;
                 }
                 if (testKeyValidity(key, "inet_protocol", validListenKeys))
@@ -456,6 +540,8 @@ void ConfigFileParser::loadFile(bool test)
                         curListener->protocol = ListenerProtocol::IPv6;
                     else if (value == "ip4_ip6")
                         curListener->protocol = ListenerProtocol::IPv46;
+                    else if (value == "unix")
+                        curListener->protocol = ListenerProtocol::Unix;
                     else
                         throw ConfigFileException(formatString("Invalid inet protocol: %s", value.c_str()));
                 }
@@ -466,6 +552,28 @@ void ConfigFileParser::loadFile(bool test)
                 if (testKeyValidity(key, "inet6_bind_address", validListenKeys))
                 {
                     curListener->inet6BindAddress = value;
+                }
+                if (testKeyValidity(key, "unix_socket_path", validListenKeys))
+                {
+                    curListener->unixSocketPath = value;
+                }
+                if (testKeyValidity(key, "unix_socket_user", validListenKeys))
+                {
+                    /*
+                     * We're not verifying the existence of the user. This would make it non-deterministic between
+                     * environments, and perhaps users want to already have the config ready before the users are
+                     * present on the system.
+                     */
+                    curListener->unixSocketUser = valueTrimmed;
+                }
+                if (testKeyValidity(key, "unix_socket_group", validListenKeys))
+                {
+                    // See comment above about not checking the the presence of the group.
+                    curListener->unixSocketGroup = valueTrimmed;
+                }
+                if (testKeyValidity(key, "unix_socket_mode", validListenKeys))
+                {
+                    curListener->unixSocketMode = full_stoul(key, value, 8);
                 }
                 if (testKeyValidity(key, "haproxy", validListenKeys))
                 {
@@ -492,8 +600,86 @@ void ConfigFileParser::loadFile(bool test)
                     bool val = stringTruthiness(value);
                     curListener->allowAnonymous = val ? AllowListenerAnonymous::Yes : AllowListenerAnonymous::No;
                 }
+                if (testKeyValidity(key, "tcp_nodelay", validListenKeys))
+                {
+                    bool val = stringTruthiness(value);
+                    curListener->tcpNoDelay = val;
+                }
+                if (testKeyValidity(key, "minimum_tls_version", validListenKeys))
+                {
+                    if (valueTrimmed == "tlsv1.3")
+                        curListener->minimumTlsVersion = TLSVersion::TLSv1_3;
+                    else if (valueTrimmed == "tlsv1.2")
+                        curListener->minimumTlsVersion = TLSVersion::TLSv1_2;
+                    else if (valueTrimmed == "tlsv1.1")
+                        curListener->minimumTlsVersion = TLSVersion::TLSv1_1;
+                    else
+                        throw ConfigFileException("Value '" + valueTrimmed + "' is not a valid value for " + key);
+                }
+                if (testKeyValidity(key, "overload_mode", validListenKeys))
+                {
+                    const std::string _val = str_tolower(value);
 
-                testCorrectNumberOfValues(key, number_of_expected_values, matches);
+                    if (_val == "log")
+                        curListener->overloadMode = OverloadMode::Log;
+                    else if (_val == "close_new_clients")
+                        curListener->overloadMode = OverloadMode::CloseNewClients;
+                    else
+                        throw ConfigFileException(formatString("Value '%s' for '%s' is invalid.", value.c_str(), key.c_str()));
+                }
+                if (testKeyValidity(key, "acme_redirect_url", validListenKeys))
+                {
+                    curListener->acmeRedirectURL = valueTrimmed;
+                }
+                if (testKeyValidity(key, "drop_on_absent_certificate", validListenKeys))
+                {
+                    curListener->dropOnAbsentCertificates = stringTruthiness(value);
+                }
+                if (testKeyValidity(key, "max_buffer_size", validListenKeys))
+                {
+                    size_t val = full_stoul(key, valueTrimmed);
+
+                    if (val > 1073741824)
+                        throw ConfigFileException("Bridge's " + key + " cannot be bigger than 1 GB");
+
+                    curListener->maxBufferSize = val;
+                }
+                if (testKeyValidity(key, "max_qos", validListenKeys))
+                {
+                    const int qos = full_stoi(key, value);
+                    if (qos < 0 || qos > 2)
+                    {
+                        std::ostringstream oss;
+                        oss << "Value " << qos << " for " << key << " is invalid.";
+                        throw ConfigFileException(oss.str());
+                    }
+                    curListener->maxQos = qos;
+                }
+                if (testKeyValidity(key, "mqtt3_qos_exceed_action", validListenKeys))
+                {
+                    if (valueTrimmed == "disconnect")
+                        curListener->mqtt3QoSExceedAction = Mqtt3QoSExceedAction::Disconnect;
+                    else if (valueTrimmed == "drop")
+                        curListener->mqtt3QoSExceedAction = Mqtt3QoSExceedAction::Drop;
+                    else
+                    {
+                        std::ostringstream oss;
+                        oss << "Value '" << valueTrimmed << "' for " << key << " is invalid.";
+                        throw ConfigFileException(oss.str());
+                    }
+                }
+                if (testKeyValidity(key, "only_allow_from", validListenKeys))
+                {
+                    Network net(valueTrimmed);
+                    curListener->exclusiveAllowList.push_back(net);
+                }
+                if (testKeyValidity(key, "deny_from", validListenKeys))
+                {
+                    Network net(valueTrimmed);
+                    curListener->denyList.push_back(net);
+                }
+
+                testCorrectNumberOfValues(key, number_of_expected_values, values);
                 continue;
             }
             else if (curParseLevel == ConfigParseLevel::Bridge)
@@ -543,10 +729,10 @@ void ConfigFileParser::loadFile(bool test)
 
                     BridgeTopicPath topicPath;
 
-                    if (matches.size() == 4)
+                    if (values.size() >= 2)
                     {
                         number_of_expected_values = 2;
-                        const std::string &qosstr = matches[3];
+                        const std::string &qosstr = values.at(1);
 
                         if (!qosstr.empty())
                         {
@@ -567,10 +753,10 @@ void ConfigFileParser::loadFile(bool test)
 
                     BridgeTopicPath topicPath;
 
-                    if (matches.size() == 4)
+                    if (values.size() >= 2)
                     {
                         number_of_expected_values = 2;
-                        const std::string &qosstr = matches[3];
+                        const std::string &qosstr = values.at(1);
 
                         if (!qosstr.empty())
                         {
@@ -650,6 +836,16 @@ void ConfigFileParser::loadFile(bool test)
 
                     curBridge->tlsMode = mode;
                 }
+                if (testKeyValidity(key, "fullchain", validBridgeKeys))
+                {
+                   checkFileExistsAndReadable(key, value, 1024*1024*100);
+                   curBridge->sslFullchain = value;
+                }
+                if (testKeyValidity(key, "privkey", validBridgeKeys))
+                {
+                   checkFileExistsAndReadable(key, value, 1024*1024*100);
+                   curBridge->sslPrivkey = value;
+                }
                 if (testKeyValidity(key, "ca_file", validBridgeKeys))
                 {
                     checkFileExistsAndReadable(key, value, 1024*1024*100);
@@ -697,8 +893,61 @@ void ConfigFileParser::loadFile(bool test)
                 {
                     curBridge->remoteRetainAvailable = stringTruthiness(value);
                 }
+                if (testKeyValidity(key, "tcp_nodelay", validBridgeKeys))
+                {
+                    curBridge->tcpNoDelay = true;
+                }
+                if (testKeyValidity(key, "local_prefix", validBridgeKeys))
+                {
+                    if (value.empty())
+                        throw ConfigFileException("Option '" + key + "' can't be empty.");
 
-                testCorrectNumberOfValues(key, number_of_expected_values, matches);
+                    if (!endsWith(value, "/"))
+                        throw ConfigFileException("Option '" + key + "' must end in a '/'.");
+
+                    curBridge->local_prefix = value;
+                }
+                if (testKeyValidity(key, "remote_prefix", validBridgeKeys))
+                {
+                    if (value.empty())
+                        throw ConfigFileException("Option '" + key + "' can't be empty.");
+
+                    if (!endsWith(value, "/"))
+                        throw ConfigFileException("Option '" + key + "' must end in a '/'.");
+
+                    curBridge->remote_prefix = value;
+                }
+                if (testKeyValidity(key, "minimum_tls_version", validBridgeKeys))
+                {
+                    if (valueTrimmed == "tlsv1.3")
+                        curBridge->minimumTlsVersion = TLSVersion::TLSv1_3;
+                    else if (valueTrimmed == "tlsv1.2")
+                        curBridge->minimumTlsVersion = TLSVersion::TLSv1_2;
+                    else if (valueTrimmed == "tlsv1.1")
+                        curBridge->minimumTlsVersion = TLSVersion::TLSv1_1;
+                    else
+                        throw ConfigFileException("Value '" + valueTrimmed + "' is not a valid value for " + key);
+                }
+                if (testKeyValidity(key, "connection_count", validBridgeKeys))
+                {
+                    if (valueTrimmed == "auto")
+                    {
+                        curBridge->connection_count = get_nprocs();
+                    }
+                    else
+                        curBridge->connection_count = full_stoul(key, valueTrimmed);
+                }
+                if (testKeyValidity(key, "max_buffer_size", validBridgeKeys))
+                {
+                    size_t val = full_stoul(key, valueTrimmed);
+
+                    if (val > 1073741824)
+                        throw ConfigFileException("Bridge's " + key + " cannot be bigger than 1 GB");
+
+                    curBridge->maxBufferSize = val;
+                }
+
+                testCorrectNumberOfValues(key, number_of_expected_values, values);
                 continue;
             }
 
@@ -769,10 +1018,36 @@ void ConfigFileParser::loadFile(bool test)
                     if (newVal > ABSOLUTE_MAX_PACKET_SIZE)
                     {
                         std::ostringstream oss;
-                        oss << "Value for max_packet_size " << newVal << "is higher than absolute maximum " << ABSOLUTE_MAX_PACKET_SIZE;
+                        oss << "Value for max_packet_size " << newVal << " is higher than absolute maximum " << ABSOLUTE_MAX_PACKET_SIZE;
                         throw ConfigFileException(oss.str());
                     }
                     tmpSettings.maxPacketSize = newVal;
+                }
+
+                if (testKeyValidity(key, "max_qos", validKeys))
+                {
+                    const int qos = full_stoi(key, value);
+                    if (qos < 0 || qos > 2)
+                    {
+                        std::ostringstream oss;
+                        oss << "Value " << qos << " for " << key << " is invalid.";
+                        throw ConfigFileException(oss.str());
+                    }
+                    tmpSettings.maxQos = qos;
+                }
+
+                if (testKeyValidity(key, "mqtt3_qos_exceed_action", validKeys))
+                {
+                    if (valueTrimmed == "disconnect")
+                        tmpSettings.mqtt3QoSExceedAction = Mqtt3QoSExceedAction::Disconnect;
+                    else if (valueTrimmed == "drop")
+                        tmpSettings.mqtt3QoSExceedAction = Mqtt3QoSExceedAction::Drop;
+                    else
+                    {
+                        std::ostringstream oss;
+                        oss << "Value '" << valueTrimmed << "' for " << key << " is invalid.";
+                        throw ConfigFileException(oss.str());
+                    }
                 }
 
                 if (testKeyValidity(key, "log_debug", validKeys))
@@ -842,7 +1117,7 @@ void ConfigFileParser::loadFile(bool test)
 
                 if (testKeyValidity(key, "expire_sessions_after_seconds", validKeys))
                 {
-                    uint32_t newVal = full_stoi(key, value);
+                    uint32_t newVal = full_stoul(key, value);
                     if (newVal > 0 && newVal < 60) // 0 means disable
                     {
                         throw ConfigFileException(formatString("expire_sessions_after_seconds value '%d' is invalid. Valid values are 0, or 60 or higher.", newVal));
@@ -930,6 +1205,10 @@ void ConfigFileParser::loadFile(bool test)
 
                     if (_val == "enabled")
                         tmpSettings.retainedMessagesMode = RetainedMessagesMode::Enabled;
+                    else if (_val == "enabled_without_persistence")
+                        tmpSettings.retainedMessagesMode = RetainedMessagesMode::EnabledWithoutPersistence;
+                    else if (_val == "enabled_without_retaining")
+                        tmpSettings.retainedMessagesMode = RetainedMessagesMode::EnabledWithoutRetaining;
                     else if (_val == "downgrade")
                         tmpSettings.retainedMessagesMode = RetainedMessagesMode::Downgrade;
                     else if (_val == "drop")
@@ -945,9 +1224,19 @@ void ConfigFileParser::loadFile(bool test)
                     uint32_t newVal = full_stoi(key, value);
                     if (newVal < 1)
                     {
-                        throw ConfigFileException(formatString("expire_retained_messages_after_seconds value '%d' is invalid. Valid values are between 1 and 4294967296.", newVal));
+                        throw ConfigFileException(formatString("expire_retained_messages_after_seconds value '%d' is invalid. Valid values are between 1 and 4294967295.", newVal));
                     }
-                    tmpSettings.expireRetainedMessagesAfterSeconds = newVal;
+                    tmpSettings.expireRetainedMessagesAfterSeconds = std::chrono::seconds(newVal);
+                }
+
+                if (testKeyValidity(key, "retained_message_node_lifetime", validKeys))
+                {
+                    const int val = full_stoi(key, value);
+
+                    if (val < 0)
+                        throw ConfigFileException("Option '" + key + "' must 0 or higher.");
+
+                    tmpSettings.retainedMessageNodeLifetime = std::chrono::seconds(val);
                 }
 
                 if (testKeyValidity(key, "expire_retained_messages_time_budget_ms", validKeys))
@@ -969,6 +1258,8 @@ void ConfigFileParser::loadFile(bool test)
                         tmpSettings.sharedSubscriptionTargeting = SharedSubscriptionTargeting::RoundRobin;
                     else if (_val == "sender_hash")
                         tmpSettings.sharedSubscriptionTargeting = SharedSubscriptionTargeting::SenderHash;
+                    else if (_val == "first")
+                        tmpSettings.sharedSubscriptionTargeting = SharedSubscriptionTargeting::First;
                     else
                         throw ConfigFileException(formatString("Value '%s' for '%s' is invalid.", value.c_str(), key.c_str()));
                 }
@@ -1025,6 +1316,128 @@ void ConfigFileParser::loadFile(bool test)
                 {
                     tmpSettings.zeroByteUsernameIsAnonymous = stringTruthiness(value);
                 }
+
+                if (testKeyValidity(key, "overload_mode", validKeys))
+                {
+                    const std::string _val = str_tolower(value);
+
+                    if (_val == "log")
+                        tmpSettings.overloadMode = OverloadMode::Log;
+                    else if (_val == "close_new_clients")
+                        tmpSettings.overloadMode = OverloadMode::CloseNewClients;
+                    else
+                        throw ConfigFileException(formatString("Value '%s' for '%s' is invalid.", value.c_str(), key.c_str()));
+                }
+
+                if (testKeyValidity(key, "max_event_loop_drift", validKeys))
+                {
+                    const int val = full_stoi(key, value);
+
+                    if (val < 500)
+                    {
+                        throw ConfigFileException("Option '" + key + "' must be higher than 500 ms.");
+                    }
+
+                    tmpSettings.maxEventLoopDrift = std::chrono::milliseconds(val);
+                }
+
+                if (testKeyValidity(key, "set_retained_message_defer_timeout", validKeys))
+                {
+                    const int val = full_stoi(key, value);
+
+                    if (val < 0)
+                        throw ConfigFileException("Option '" + key + "' must 0 or higher.");
+
+                    tmpSettings.setRetainedMessageDeferTimeout = std::chrono::milliseconds(val);
+                }
+
+                if (testKeyValidity(key, "set_retained_message_defer_timeout_spread", validKeys))
+                {
+                    const int val = full_stoi(key, value);
+
+                    if (val < 0)
+                        throw ConfigFileException("Option '" + key + "' must 0 or higher.");
+
+                    tmpSettings.setRetainedMessageDeferTimeoutSpread = std::chrono::milliseconds(val);
+                }
+
+                if (testKeyValidity(key, "save_state_interval", validKeys))
+                {
+                    const int val = full_stoi(key, value);
+
+                    if (val < 300)
+                        throw ConfigFileException("Option '" + key + "' must 300 or higher.");
+
+                    tmpSettings.saveStateInterval = std::chrono::seconds(val);
+                }
+
+                if (testKeyValidity(key, "subscription_node_lifetime", validKeys))
+                {
+                    const int val = full_stoi(key, value);
+
+                    if (val < 0)
+                        throw ConfigFileException("Option '" + key + "' must 0 or higher.");
+
+                    tmpSettings.subscriptionNodeLifetime = std::chrono::seconds(val);
+                }
+
+                if (testKeyValidity(key, "subscription_identifiers_enabled", validKeys))
+                {
+                    bool tmp = stringTruthiness(value);
+                    tmpSettings.subscriptionIdentifierEnabled = tmp;
+                }
+
+                if (testKeyValidity(key, "persistence_data_to_save", validKeys))
+                {
+                    tmpSettings.persistenceDataToSave.clearAll();
+
+                    int new_correct_number_of_args = 0;
+
+                    for(std::string arg : values)
+                    {
+                        new_correct_number_of_args++;
+                        bool set = true;
+
+                        if (arg.length() > 0 && arg.at(0) == '!')
+                        {
+                            set = false;
+                            arg.erase(0, 1);
+                        }
+
+                        if (arg == "all")
+                        {
+                            if (set)
+                                tmpSettings.persistenceDataToSave.setAll();
+                            else
+                                tmpSettings.persistenceDataToSave.clearAll();
+                        }
+                        else if (arg == "sessions_and_subscriptions")
+                        {
+                            if (set)
+                                tmpSettings.persistenceDataToSave.setFlag(PersistenceDataToSave::SessionsAndSubscriptions);
+                            else
+                                tmpSettings.persistenceDataToSave.clearFlag(PersistenceDataToSave::SessionsAndSubscriptions);
+                        }
+                        else if (arg == "retained_messages")
+                        {
+                            if (set)
+                                tmpSettings.persistenceDataToSave.setFlag(PersistenceDataToSave::RetainedMessages);
+                            else
+                                tmpSettings.persistenceDataToSave.clearFlag(PersistenceDataToSave::RetainedMessages);
+                        }
+                        else if (arg == "bridge_info")
+                        {
+                            if (set)
+                                tmpSettings.persistenceDataToSave.setFlag(PersistenceDataToSave::BridgeInfo);
+                            else
+                                tmpSettings.persistenceDataToSave.clearFlag(PersistenceDataToSave::BridgeInfo);
+                        }
+                        else
+                            throw ConfigFileException("Value '" + arg + "' is not a valid mode for " + key);
+                    }
+
+                    number_of_expected_values = new_correct_number_of_args;
+                }
             }
         }
         catch (std::invalid_argument &ex) // catch for the stoi()
@@ -1032,15 +1445,31 @@ void ConfigFileParser::loadFile(bool test)
             throw ConfigFileException(ex.what());
         }
 
-        testCorrectNumberOfValues(key, number_of_expected_values, matches);
+        testCorrectNumberOfValues(key, number_of_expected_values, values);
     }
 
-    tmpSettings.checkUniqueBridgeNames();
+    checkUniqueBridgeNames(preMultipliedBridges);
+
+    const std::string share_name_path = tmpSettings.getGeneratedShareNamesFilePath();
+    globals->bridgeClientGroupIds.loadShareNames(share_name_path, !test);
+
+    for (const BridgeConfig &bc : preMultipliedBridges)
+    {
+        std::vector<BridgeConfig> many = bc.multiply();
+
+        for (BridgeConfig &b : many)
+        {
+            tmpSettings.bridges.push_back(std::move(b));
+        }
+    }
+
     tmpSettings.authOptCompatWrap = AuthOptCompatWrap(pluginOpts);
     tmpSettings.flashmqpluginOpts = std::move(pluginOpts);
 
     if (!test)
     {
+        globals->bridgeClientGroupIds.saveShareNames(share_name_path);
+
         this->settings = tmpSettings;
     }
 }

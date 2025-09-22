@@ -11,6 +11,7 @@ See LICENSE for license details.
 #include "sessionsandsubscriptionsdb.h"
 
 #include <inttypes.h>
+#include <optional>
 
 #include "mqttpacket.h"
 #include "threadglobals.h"
@@ -21,47 +22,55 @@ See LICENSE for license details.
 
 #include <cassert>
 
-SubscriptionForSerializing::SubscriptionForSerializing(const std::string &clientId, uint8_t qos, bool noLocal, bool retainAsPublished) :
+SubscriptionForSerializing::SubscriptionForSerializing(const std::string &clientId, uint8_t qos, bool noLocal, bool retainAsPublished,
+                                                       uint32_t subscriptionidentifier) :
     clientId(clientId),
     qos(qos),
     noLocal(noLocal),
-    retainAsPublished(retainAsPublished)
+    retainAsPublished(retainAsPublished),
+    subscriptionidentifier(subscriptionidentifier)
 {
 
 }
 
-SubscriptionForSerializing::SubscriptionForSerializing(const std::string &clientId, uint8_t qos, bool noLocal, bool retainAsPublished, const std::string &shareName) :
+SubscriptionForSerializing::SubscriptionForSerializing(const std::string &clientId, uint8_t qos, bool noLocal, bool retainAsPublished,
+                                                       uint32_t subscriptionidentifier, const std::string &shareName) :
     clientId(clientId),
     qos(qos),
     shareName(shareName),
     noLocal(noLocal),
-    retainAsPublished(retainAsPublished)
+    retainAsPublished(retainAsPublished),
+    subscriptionidentifier(subscriptionidentifier)
 {
 
 }
 
-SubscriptionForSerializing::SubscriptionForSerializing(const std::string &&clientId, uint8_t qos, bool noLocal, bool retainAsPublished) :
+SubscriptionForSerializing::SubscriptionForSerializing(const std::string &&clientId, uint8_t qos, bool noLocal, bool retainAsPublished,
+                                                       uint32_t subscriptionidentifier) :
     clientId(std::move(clientId)),
     qos(qos),
     noLocal(noLocal),
-    retainAsPublished(retainAsPublished)
+    retainAsPublished(retainAsPublished),
+    subscriptionidentifier(subscriptionidentifier)
 {
 
 }
 
-SubscriptionForSerializing::SubscriptionForSerializing(const std::string &&clientId, SubscriptionOptionsByte options, const std::string &shareName) :
+SubscriptionForSerializing::SubscriptionForSerializing(const std::string &&clientId, SubscriptionOptionsByte options,
+                                                       uint32_t subscriptionidentifier, const std::string &shareName) :
     clientId(std::move(clientId)),
     qos(options.getQos()),
     shareName(shareName),
     noLocal(options.getNoLocal()),
-    retainAsPublished(options.getRetainAsPublished())
+    retainAsPublished(options.getRetainAsPublished()),
+    subscriptionidentifier(subscriptionidentifier)
 {
 
 }
 
 SubscriptionOptionsByte SubscriptionForSerializing::getSubscriptionOptions() const
 {
-    return SubscriptionOptionsByte(qos, noLocal, retainAsPublished);
+    return SubscriptionOptionsByte(qos, noLocal, retainAsPublished, RetainHandling::SendRetainedMessagesAtSubscribe);
 }
 
 SessionsAndSubscriptionsDB::SessionsAndSubscriptionsDB(const std::string &filePath) : PersistenceFile(filePath)
@@ -71,12 +80,14 @@ SessionsAndSubscriptionsDB::SessionsAndSubscriptionsDB(const std::string &filePa
 
 void SessionsAndSubscriptionsDB::openWrite()
 {
-    PersistenceFile::openWrite(MAGIC_STRING_SESSION_FILE_V5);
+    PersistenceFile::openWrite(MAGIC_STRING_SESSION_FILE_V8);
 }
 
 void SessionsAndSubscriptionsDB::openRead()
 {
-    PersistenceFile::openRead();
+    const std::string current_magic_string(MAGIC_STRING_SESSION_FILE_V8);
+
+    PersistenceFile::openRead(current_magic_string);
 
     if (detectedVersionString == MAGIC_STRING_SESSION_FILE_V1)
         readVersion = ReadVersion::v1;
@@ -88,11 +99,17 @@ void SessionsAndSubscriptionsDB::openRead()
         readVersion = ReadVersion::v4;
     else if (detectedVersionString == MAGIC_STRING_SESSION_FILE_V5)
         readVersion = ReadVersion::v5;
+    else if (detectedVersionString == MAGIC_STRING_SESSION_FILE_V6)
+        readVersion = ReadVersion::v6;
+    else if (detectedVersionString == MAGIC_STRING_SESSION_FILE_V7)
+        readVersion = ReadVersion::v7;
+    else if (detectedVersionString == current_magic_string)
+        readVersion = ReadVersion::v8;
     else
         throw std::runtime_error("Unknown file version.");
 }
 
-SessionsAndSubscriptionsResult SessionsAndSubscriptionsDB::readDataV3V4V5()
+SessionsAndSubscriptionsResult SessionsAndSubscriptionsDB::readDataV3V4V5V6V7()
 {
     const Settings &settings = *ThreadGlobals::getSettings();
 
@@ -120,8 +137,8 @@ SessionsAndSubscriptionsResult SessionsAndSubscriptionsDB::readDataV3V4V5()
         CirBuf cirbuf(1024);
 
         std::shared_ptr<ThreadData> dummyThreadData; // which thread am I going get/use here?
-        std::shared_ptr<Client> dummyClient(new Client(0, dummyThreadData, nullptr, false, false, nullptr, settings, false));
-        dummyClient->setClientProperties(ProtocolVersion::Mqtt5, "Dummyforloadingqueuedqos", "nobody", true, 60);
+        std::shared_ptr<Client> dummyClient(std::make_shared<Client>(ClientType::Normal, 0, dummyThreadData, FmqSsl(), ConnectionProtocol::Mqtt, false, nullptr, settings, false));
+        dummyClient->setClientProperties(ProtocolVersion::Mqtt5, "Dummyforloadingqueuedqos", {}, "nobody", true, 60);
 
         for (uint32_t i = 0; i < nrOfSessions; i++)
         {
@@ -130,66 +147,77 @@ SessionsAndSubscriptionsResult SessionsAndSubscriptionsDB::readDataV3V4V5()
             std::string username = readString(eofFound);
             std::string clientId = readString(eofFound);
 
-            std::shared_ptr<Session> ses = std::make_shared<Session>();
+            std::optional<std::string> fmq_client_group_id;
+            if (readVersion >= ReadVersion::v8)
+                fmq_client_group_id = readOptionalString(eofFound);
+
+            std::shared_ptr<Session> ses = std::make_shared<Session>(clientId, username, fmq_client_group_id);
             result.sessions.push_back(ses);
-            ses->username = username;
-            ses->client_id = clientId;
 
             logger->logf(LOG_DEBUG, "Loading session '%s'.", ses->getClientId().c_str());
 
-            const uint32_t nrOfQueuedQoSPackets = readUint32(eofFound);
-            for (uint32_t i = 0; i < nrOfQueuedQoSPackets; i++)
             {
-                const uint16_t fixed_header_length = readUint16(eofFound);
-                const uint16_t id = readUint16(eofFound);
-                const uint32_t originalPubAge = readUint32(eofFound);
-                const uint32_t packlen = readUint32(eofFound);
-                const std::string sender_clientid = readString(eofFound);
-                const std::string sender_username = readString(eofFound);
+                MutexLocked<Session::QoSData> qos_locked = ses->qos.lock();
 
-                assert(id > 0);
+                const uint32_t nrOfQueuedQoSPackets = readUint32(eofFound);
+                for (uint32_t i = 0; i < nrOfQueuedQoSPackets; i++)
+                {
+                    const uint16_t fixed_header_length = readUint16(eofFound);
+                    const uint16_t id = readUint16(eofFound);
+                    const uint32_t originalPubAge = readUint32(eofFound);
+                    const uint32_t packlen = readUint32(eofFound);
+                    const std::string sender_clientid = readString(eofFound);
+                    const std::string sender_username = readString(eofFound);
 
-                cirbuf.reset();
-                cirbuf.ensureFreeSpace(packlen + 32);
+                    std::optional<std::string> topic_override;
+                    if (readVersion >= ReadVersion::v7)
+                        topic_override = readOptionalString(eofFound);
 
-                readCheck(cirbuf.headPtr(), 1, packlen, f);
-                cirbuf.advanceHead(packlen);
-                MqttPacket pack(cirbuf, packlen, fixed_header_length, dummyClient);
+                    assert(id > 0);
 
-                pack.parsePublishData();
-                Publish pub(pack.getPublishData());
+                    cirbuf.reset();
+                    cirbuf.ensureFreeSpace(packlen + 32);
 
-                pub.client_id = sender_clientid;
-                pub.username = sender_username;
+                    readCheck(cirbuf.headPtr(), 1, packlen, f);
+                    cirbuf.advanceHead(packlen);
+                    MqttPacket pack(cirbuf.readToVector(packlen), fixed_header_length, dummyClient);
 
-                const uint32_t newPubAge = persistence_state_age + originalPubAge;
-                pub.createdAt = timepointFromAge(newPubAge);
+                    pack.parsePublishData(dummyClient);
+                    Publish pub(pack.getPublishData());
 
-                logger->logf(LOG_DEBUG, "Loaded QoS %d message for topic '%s' for session '%s'.", pub.qos, pub.topic.c_str(), ses->getClientId().c_str());
-                ses->qosPacketQueue.queuePublish(std::move(pub), id);
+                    pub.client_id = sender_clientid;
+                    pub.username = sender_username;
+
+                    const uint32_t newPubAge = persistence_state_age + originalPubAge;
+                    if (pub.expireInfo)
+                        pub.expireInfo->createdAt = timepointFromAge(newPubAge);
+
+                    logger->logf(LOG_DEBUG, "Loaded QoS %d message for topic '%s' for session '%s'.", pub.qos, pub.topic.c_str(), ses->getClientId().c_str());
+                    qos_locked->qosPacketQueue.queuePublish(std::move(pub), id, topic_override);
+                }
+
+                const uint32_t nrOfIncomingPacketIds = readUint32(eofFound);
+                for (uint32_t i = 0; i < nrOfIncomingPacketIds; i++)
+                {
+                    uint16_t id = readUint16(eofFound);
+                    assert(id > 0);
+                    logger->logf(LOG_DEBUG, "Loaded incomming QoS2 message id %d.", id);
+                    qos_locked->incomingQoS2MessageIds.insert(id);
+                }
+
+                const uint32_t nrOfOutgoingPacketIds = readUint32(eofFound);
+                for (uint32_t i = 0; i < nrOfOutgoingPacketIds; i++)
+                {
+                    uint16_t id = readUint16(eofFound);
+                    assert(id > 0);
+                    logger->logf(LOG_DEBUG, "Loaded outgoing QoS2 message id %d.", id);
+                    qos_locked->outgoingQoS2MessageIds.insert(id);
+                }
+
+                const uint16_t nextPacketId = readUint16(eofFound);
+                logger->logf(LOG_DEBUG, "Loaded next packetid %d.", qos_locked->nextPacketId);
+                qos_locked->nextPacketId = nextPacketId;
             }
-
-            const uint32_t nrOfIncomingPacketIds = readUint32(eofFound);
-            for (uint32_t i = 0; i < nrOfIncomingPacketIds; i++)
-            {
-                uint16_t id = readUint16(eofFound);
-                assert(id > 0);
-                logger->logf(LOG_DEBUG, "Loaded incomming QoS2 message id %d.", id);
-                ses->incomingQoS2MessageIds.insert(id);
-            }
-
-            const uint32_t nrOfOutgoingPacketIds = readUint32(eofFound);
-            for (uint32_t i = 0; i < nrOfOutgoingPacketIds; i++)
-            {
-                uint16_t id = readUint16(eofFound);
-                assert(id > 0);
-                logger->logf(LOG_DEBUG, "Loaded outgoing QoS2 message id %d.", id);
-                ses->outgoingQoS2MessageIds.insert(id);
-            }
-
-            const uint16_t nextPacketId = readUint16(eofFound);
-            logger->logf(LOG_DEBUG, "Loaded next packetid %d.", ses->nextPacketId);
-            ses->nextPacketId = nextPacketId;
 
             const uint32_t originalSessionExpiryInterval = readUint32(eofFound);
             const uint32_t compensatedSessionExpiry = persistence_state_age > originalSessionExpiryInterval ? 0 : originalSessionExpiryInterval - persistence_state_age;
@@ -220,8 +248,8 @@ SessionsAndSubscriptionsResult SessionsAndSubscriptionsDB::readDataV3V4V5()
 
                 readCheck(cirbuf.headPtr(), 1, packlen, f);
                 cirbuf.advanceHead(packlen);
-                MqttPacket publishpack(cirbuf, packlen, fixed_header_length, dummyClient);
-                publishpack.parsePublishData();
+                MqttPacket publishpack(cirbuf.readToVector(packlen), fixed_header_length, dummyClient);
+                publishpack.parsePublishData(dummyClient);
                 WillPublish willPublish = publishpack.getPublishData();
                 willPublish.will_delay = stateAgecompensatedWillDelay;
 
@@ -251,9 +279,13 @@ SessionsAndSubscriptionsResult SessionsAndSubscriptionsDB::readDataV3V4V5()
                 std::string clientId = readString(eofFound);
                 const SubscriptionOptionsByte subscriptionOptions(readUint8(eofFound));
 
-                logger->logf(LOG_DEBUG, "Saving session '%s' subscription to '%s' QoS %d.", clientId.c_str(), topic.c_str(), subscriptionOptions.getQos());
+                uint32_t subscription_identifier = 0;
+                if (readVersion >= ReadVersion::v6)
+                    subscription_identifier = readUint32(eofFound);
 
-                SubscriptionForSerializing sub(std::move(clientId), subscriptionOptions, sharename);
+                logger->logf(LOG_DEBUG, "Loading session '%s' subscription to '%s' QoS %d.", clientId.c_str(), topic.c_str(), subscriptionOptions.getQos());
+
+                SubscriptionForSerializing sub(std::move(clientId), subscriptionOptions, subscription_identifier, sharename);
                 result.subscriptions[topic].push_back(std::move(sub));
             }
 
@@ -283,7 +315,7 @@ void SessionsAndSubscriptionsDB::saveData(const std::vector<std::shared_ptr<Sess
     std::vector<std::shared_ptr<Session>> sessionsToSave;
     // Sessions created with clean session need to be destroyed when disconnecting, so no point in saving them.
     std::copy_if(sessions.begin(), sessions.end(), std::back_inserter(sessionsToSave), [](const std::shared_ptr<Session> &ses) {
-        return !ses->destroyOnDisconnect;
+        return ses && !ses->destroyOnDisconnect;
     });
 
     writeUint32(sessionsToSave.size());
@@ -293,7 +325,7 @@ void SessionsAndSubscriptionsDB::saveData(const std::vector<std::shared_ptr<Sess
     for (std::shared_ptr<Session> &ses : sessionsToSave)
     {
         {
-            std::lock_guard<std::mutex> sessionLocker(ses->qosQueueMutex);
+            MutexLocked<Session::QoSData> qos_locked = ses->qos.lock();
 
             logger->logf(LOG_DEBUG, "Saving session '%s'.", ses->getClientId().c_str());
 
@@ -303,19 +335,18 @@ void SessionsAndSubscriptionsDB::saveData(const std::vector<std::shared_ptr<Sess
 
             writeString(ses->username);
             writeString(ses->client_id);
+            writeOptionalString(ses->fmq_client_group_id);
 
-            const size_t qosPacketsExpected = ses->qosPacketQueue.size();
+            const size_t qosPacketsExpected = qos_locked->qosPacketQueue.size();
             size_t qosPacketsCounted = 0;
             writeUint32(qosPacketsExpected);
 
-            std::shared_ptr<QueuedPublish> qp = ses->qosPacketQueue.getTail();
+            std::shared_ptr<QueuedPublish> qp = qos_locked->qosPacketQueue.getTail();
             while (qp)
             {
-                QueuedPublish &p = *qp;
-
                 qosPacketsCounted++;
 
-                Publish &pub = p.getPublish();
+                Publish &pub = qp->getPublish();
 
                 assert(!pub.skipTopic);
                 assert(pub.topicAlias == 0);
@@ -323,20 +354,22 @@ void SessionsAndSubscriptionsDB::saveData(const std::vector<std::shared_ptr<Sess
                 logger->logf(LOG_DEBUG, "Saving QoS %d message for topic '%s'.", pub.qos, pub.topic.c_str());
 
                 MqttPacket pack(ProtocolVersion::Mqtt5, pub);
-                pack.setPacketId(p.getPacketId());
+                pack.setPacketId(qp->getPacketId());
                 const uint32_t packSize = pack.getSizeIncludingNonPresentHeader();
                 cirbuf.reset();
                 cirbuf.ensureFreeSpace(packSize + 32);
                 pack.readIntoBuf(cirbuf);
 
-                const uint32_t pubAge = ageFromTimePoint(pub.getCreatedAt());
+                const uint32_t pubAge = pub.expireInfo ? ageFromTimePoint(pub.expireInfo.value().createdAt) : 0;
 
                 writeUint16(pack.getFixedHeaderLength());
-                writeUint16(p.getPacketId());
+                writeUint16(qp->getPacketId());
                 writeUint32(pubAge);
                 writeUint32(packSize);
                 writeString(pub.client_id);
                 writeString(pub.username);
+                writeOptionalString(qp->getTopicOverride());
+
                 writeCheck(cirbuf.tailPtr(), 1, cirbuf.usedBytes(), f);
 
                 qp = qp->next;
@@ -344,35 +377,35 @@ void SessionsAndSubscriptionsDB::saveData(const std::vector<std::shared_ptr<Sess
 
             assert(qosPacketsExpected == qosPacketsCounted);
 
-            writeUint32(ses->incomingQoS2MessageIds.size());
-            for (uint16_t id : ses->incomingQoS2MessageIds)
+            writeUint32(qos_locked->incomingQoS2MessageIds.size());
+            for (uint16_t id : qos_locked->incomingQoS2MessageIds)
             {
                 logger->logf(LOG_DEBUG, "Writing incomming QoS2 message id %d.", id);
                 writeUint16(id);
             }
 
-            writeUint32(ses->outgoingQoS2MessageIds.size());
-            for (uint16_t id : ses->outgoingQoS2MessageIds)
+            writeUint32(qos_locked->outgoingQoS2MessageIds.size());
+            for (uint16_t id : qos_locked->outgoingQoS2MessageIds)
             {
                 logger->logf(LOG_DEBUG, "Writing outgoing QoS2 message id %d.", id);
                 writeUint16(id);
             }
 
-            logger->logf(LOG_DEBUG, "Writing next packetid %d.", ses->nextPacketId);
-            writeUint16(ses->nextPacketId);
+            logger->logf(LOG_DEBUG, "Writing next packetid %d.", qos_locked->nextPacketId);
+            writeUint16(qos_locked->nextPacketId);
 
             writeUint32(ses->getCurrentSessionExpiryInterval());
 
-            const bool hasWillThatShouldSurviveRestart = ses->getWill().operator bool() && ses->getWill()->will_delay > 0;
+            std::shared_ptr<WillPublish> will = ses->getWill();
+            const bool hasWillThatShouldSurviveRestart = will.operator bool() && will->will_delay > 0;
             writeUint16(static_cast<uint16_t>(hasWillThatShouldSurviveRestart));
 
             if (hasWillThatShouldSurviveRestart)
             {
-                WillPublish &will = *ses->getWill().get();
-                MqttPacket willpacket(ProtocolVersion::Mqtt5, will);
+                MqttPacket willpacket(ProtocolVersion::Mqtt5, *will);
 
                 // Dummy, to please the parser on reading.
-                if (will.qos > 0)
+                if (will->qos > 0)
                     willpacket.setPacketId(666);
 
                 const uint32_t packSize = willpacket.getSizeIncludingNonPresentHeader();
@@ -381,11 +414,11 @@ void SessionsAndSubscriptionsDB::saveData(const std::vector<std::shared_ptr<Sess
                 willpacket.readIntoBuf(cirbuf);
 
                 writeUint16(willpacket.getFixedHeaderLength());
-                writeUint32(will.will_delay);
-                writeUint32(will.getQueuedAtAge());
+                writeUint32(will->will_delay);
+                writeUint32(will->getQueuedAtAge());
                 writeUint32(packSize);
-                writeString(will.client_id);
-                writeString(will.username);
+                writeString(will->client_id);
+                writeString(will->username);
                 writeCheck(cirbuf.tailPtr(), 1, cirbuf.usedBytes(), f);
             }
         }
@@ -422,6 +455,7 @@ void SessionsAndSubscriptionsDB::saveData(const std::vector<std::shared_ptr<Sess
             writeString(subscription.shareName);
             writeString(subscription.clientId);
             writeUint8(subscription.getSubscriptionOptions().b);
+            writeUint32(subscription.subscriptionidentifier); // Added in file version 6.
         }
     }
 
@@ -439,8 +473,8 @@ SessionsAndSubscriptionsResult SessionsAndSubscriptionsDB::readData()
         logger->logf(LOG_WARNING, "File '%s' is version 1, an internal development version that was never finalized. Not reading.", getFilePath().c_str());
     if (readVersion == ReadVersion::v2)
         logger->logf(LOG_WARNING, "File '%s' is version 2, an internal development version that was never finalized. Not reading.", getFilePath().c_str());
-    if (readVersion >= ReadVersion::v3 || readVersion == ReadVersion::v4 || readVersion == ReadVersion::v5)
-        return readDataV3V4V5();
+    if (readVersion >= ReadVersion::v3)
+        return readDataV3V4V5V6V7();
 
     return defaultResult;
 }

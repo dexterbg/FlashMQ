@@ -16,8 +16,12 @@
   encoding="UTF-8"
   indent="yes"/>
 
+  <xsl:param name="dbk5.reference"/>
+
+  <xsl:variable name="reference" select="document($dbk5.reference)/dbk:reference"/>
+
   <xsl:template match="/">
-    <html>
+    <html data-color-scheme="light" data-fallback-color-scheme="light">
       <xsl:apply-templates select="/dbk:*/@xml:lang"/>
       <xsl:apply-templates select="node()"/>
     </html>
@@ -75,11 +79,45 @@
       </title>
 
       <style type="text/css" media="screen"><![CDATA[
+        html[data-color-scheme=light] {
+          --bgcolor: #fff;
+          --pre-bgcolor: #ddd;
+          --pre-color: #000;
+          --main-color: #000;
+          --h1-color: #111;
+          --h2-color: #111;
+          --h3-color: #111;
+          --dt-color: #111;
+          --link-color: blue;
+          --vlink-color: purple;
+          --alink-color: red;
+          --hash-color: #aaa;
+          --hash-hover-color: #111;
+          --code-bgcolor: transparent;
+        }
+        html[data-color-scheme=dark] {
+          --bgcolor: #111;
+          --pre-bgcolor: #000;
+          --pre-color: lightgrey;
+          --main-color: lightgrey;
+          --h1-color: lightgrey;
+          --h2-color: lightgrey;
+          --h3-color: lightgrey;
+          --dt-color: lightgrey;
+          --link-color: lightblue;
+          --vlink-color: lightpink;
+          --alink-color: lightcoral;
+          --hash-color: grey;
+          --hash-hover-color: #fff;
+          --code-bgcolor: transparent;
+        }
         html {
           margin: 0;
           padding: 0;
           font-size: 18px;  /* Set rem */
           font-family: sans-serif;
+          background-color: var(--bgcolor);
+          color: var(--main-color);
         }
         body {
           padding: 1rem 2rem;
@@ -100,7 +138,7 @@
           line-height: 1.2em;
           font-size: 2rem;
           font-weight: bold;
-          color: #111;
+          color: var(--h1-color);
         }
         h1 code.manvolnum {
           font-size: 70%;
@@ -115,13 +153,13 @@
           line-height: 1.2em;
           font-size: .9rem;
           font-weight: 600;
-          color: #111;
+          color: var(--h2-color);
           text-transform: uppercase;
         }
         dt {
           margin-bottom: -.5rem;
           font-weight: bold;
-          color: #111;
+          color: var(--dt-color);
         }
         dt .replaceable {
           text-decoration: underline;
@@ -130,30 +168,135 @@
         dd {
           margin-bottom: 2em;
         }
+        a:link {
+          color: var(--link-color);
+        }
+        a:visited {
+          color: var(--vlink-color);
+        }
         a.hash-anchor {
           margin-left: .5em;
-          color: #aaa;
+          color: var(--hash-color);
           text-decoration: none;
           font-weight: normal;
         }
         a.hash-anchor:hover {
           text-decoration: underline;
-          color: #111;
+          color: var(--hash-hover-color);
         }
         code {
+          background-color: var(--code-bgcolor);
           font-family: monospace;
           font-weight: bold;
         }
         pre.monospaced, pre.cmdsynopsis {
-          background-color: #ddd;
-          font-family: monospace;
+          background-color: var(--pre-bgcolor);
           padding: 2em 2em;
+          color: var(--pre-color);
+          font-family: monospace;
+        }
+
+        .color-scheme-switch {
+          position: fixed;
+          top: 0;
+          right: 0;
+
+          input {
+            display: none;
+          }
+          label {
+            margin: 0;
+            box-sizing: border-box;
+            display: inline-block;
+            position: relative;
+            height: 32px;
+            width: 32px;
+            font-size: 20px;
+            padding: 6px;
+            line-height: 20px;
+            cursor: pointer;
+            text-align: center;
+          }
+          input[value=""] + label {
+            background-color: transparent;
+            color: var(--main-color);
+          }
+          input[value=light] + label {
+            background-color: white;
+            color: black;
+          }
+          input[value=dark] + label {
+            background-color: black;
+            color: white;
+          }
+          input:checked + label::before {
+            content: '';
+            position: absolute;
+            bottom: -6px;
+            left: 12px;
+            width: 6px;
+            height: 6px;
+            border: 2px solid black;
+            border-radius: 50%;
+            background-color: white;
+          }
         }
       ]]></style>
+
+      <xsl:apply-templates select="." mode="html-refentry-last-child"/>
     </head>
     <body>
+      <nav class="color-scheme-switch" hidden="true">
+        <input type="radio" id="color-scheme-browser-default" checked="true" name="color-scheme" value=""/><label for="color-scheme-browser-default" title="Follow browser default">A</label>
+        <input type="radio" id="color-scheme-light" name="color-scheme" value="light"/><label for="color-scheme-light" title="Change to light theme">☀</label>
+        <input type="radio" id="color-scheme-dark" name="color-scheme" value="dark"/><label for="color-scheme-dark" title="Change to dark theme">⏾</label>
+      </nav>
+      <script><![CDATA[
+      function setColorScheme(colorScheme) {
+        if (!colorScheme) {
+          localStorage.removeItem('colorScheme');
+        }
+        else {
+          localStorage.setItem('colorScheme', colorScheme);
+        }
+
+        document.querySelector('html').dataset.colorScheme = getColorScheme();
+      }
+
+      function getColorScheme() {
+        const localValue = localStorage.getItem('colorScheme');
+        if (localValue !== null) {
+          return localValue;
+        }
+
+        const browserValue = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        if (browserValue !== null) {
+          return browserValue;
+        }
+
+        return document.querySelector('html').dataset.fallbackColorScheme;
+      }
+
+      document.querySelectorAll('.color-scheme-switch').forEach(el => {
+        el.hidden = false;
+
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+          document.querySelector('html').dataset.colorScheme = getColorScheme();
+        });
+
+        el.querySelectorAll('input').forEach(input => {
+          if (input.checked) {
+            setColorScheme(input.value);
+          }
+          input.addEventListener('change', (event) => {
+            setColorScheme(event.target.value);
+          });
+        });
+      });
+      ]]></script>
       <article>
         <xsl:apply-templates select="@xml:id"/>
+        <xsl:apply-templates select="." mode="html-article-first-child"/>
         <header>
           <h1>
             <xsl:choose>
@@ -190,8 +333,12 @@
 
         <xsl:apply-templates select="dbk:refsynopsisdiv | dbk:refsect1 | dbk:refsection"/>
       </article>
+
+      <xsl:apply-templates select="." mode="html-body-last-child"/>
     </body>
   </xsl:template>
+
+  <xsl:template match="dbk:info"/>
 
   <xsl:template match="dbk:refsynopsisdiv">
     <section class="refsynopsisdiv">
@@ -303,7 +450,7 @@
           <xsl:value-of select="@role"/>
         </xsl:if>
       </xsl:attribute>
-      <xsl:apply-templates select="@*[local-name() != 'class'] | node()"/>
+      <xsl:apply-templates select="text()"/>
     </pre>
   </xsl:template>
 
@@ -327,7 +474,9 @@
           <xsl:apply-templates select="@xml:id"/>
         </xsl:otherwise>
       </xsl:choose>
-      <xsl:apply-templates select="@* | node()"/>
+      <xsl:apply-templates select="@*"/>
+      <xsl:apply-templates select="." mode="html-dt-first-child"/>
+      <xsl:apply-templates select="node()"/>
       <xsl:choose>
         <xsl:when test="not(preceding-sibling::dbk:term)">
           <xsl:apply-templates select="../@xml:id" mode="anchor"/>
@@ -363,7 +512,15 @@
     </strong>
   </xsl:template>
 
-  <xsl:template match="dbk:filename | dbk:command | dbk:literal | dbk:systemitem | dbk:property | dbk:function | dbk:userinput | dbk:code | dbk:replaceable | dbk:option" name="monospace">
+  <xsl:template match="dbk:citetitle">
+    <cite>
+      <xsl:apply-templates select="@* | node()"/>
+    </cite>
+  </xsl:template>
+
+  <xsl:template match="dbk:citetitle/@pubwork"/>
+
+  <xsl:template match="dbk:filename | dbk:command | dbk:literal | dbk:systemitem | dbk:property | dbk:function | dbk:userinput | dbk:code | dbk:replaceable | dbk:option | dbk:symbol | dbk:envvar" name="monospace">
     <code>
       <xsl:attribute name="class">
         <xsl:value-of select="local-name(.)"/>
@@ -393,6 +550,30 @@
   </xsl:template>
 
   <xsl:template match="dbk:citerefentry">
+    <xsl:variable name="refentry" select="$reference/dbk:refentry[dbk:refmeta/dbk:refentrytitle/text() = current()/dbk:refentrytitle/text() and dbk:refmeta/dbk:manvolnum/text()=current()/dbk:manvolnum/text()]"/>
+    <!--<xsl:variable name="refentry" select="$reference/dbk:refentry[dbk:refmeta/dbk:refname/text()=current()/dbk:refentrytitle/text()]"/>-->
+    <xsl:choose>
+      <xsl:when test="$refentry">
+        <xsl:if test="not($refentry/dbk:info/dbk:biblioid[@class='uri'])">
+          <xsl:message terminate="yes">
+            <xsl:text>refentry/info/biblioid[@class='uri'] missing in source DocBook for man:</xsl:text>
+            <xsl:value-of select="concat(dbk:refentrytitle, '(', dbk:manvolnum, ')')"/>
+          </xsl:message>
+        </xsl:if>
+        <a>
+          <xsl:attribute name="href">
+            <xsl:value-of select="$refentry/dbk:info/dbk:biblioid[@class='uri']"/>
+          </xsl:attribute>
+          <xsl:apply-templates select="." mode="content"/>
+        </a>
+      </xsl:when>
+      <xsl:otherwise>
+        <xsl:apply-templates select="." mode="content"/>
+      </xsl:otherwise>
+    </xsl:choose>
+  </xsl:template>
+
+  <xsl:template match="dbk:citerefentry" mode="content">
     <cite class="citerefentry">
       <span class="refentrytitle">
         <xsl:value-of select="dbk:refentrytitle"/>
@@ -405,7 +586,19 @@
     </cite>
   </xsl:template>
 
-  <xsl:template match="dbk:simplelist[@type='inline']">
+  <xsl:template match="dbk:itemizedlist | dbk:simplelist[@type='vert' or not(@type)]">
+    <ul>
+      <xsl:apply-templates select="node()"/>
+    </ul>
+  </xsl:template>
+
+  <xsl:template match="dbk:itemizedlist/dbk:listitem | dbk:simplelist[@type='vert' or not(@type)]/dbk:member">
+    <li>
+      <xsl:apply-templates select="node()"/>
+    </li>
+  </xsl:template>
+
+  <xsl:template match="dbk:simplelist[@type='inline' or @type='horiz']">
     <span class="simplelist inline">
       <xsl:apply-templates select="@*[local-name != 'inline']"/>
       <xsl:apply-templates select="node()"/>
@@ -421,5 +614,21 @@
     <span class="member">
       <xsl:apply-templates select="node()"/>
     </span>
+  </xsl:template>
+
+  <xsl:template match="@arch|@audience|@condition|@conformance|@os|@revision|@security|@userlevel|@vendor|@wordsize">
+    <xsl:attribute name="data-{name()}">
+      <xsl:value-of select="."/>
+    </xsl:attribute>
+  </xsl:template>
+
+  <xsl:template match="dbk:*[@outputformat][not(@outputformat='html')]"/>
+
+  <xsl:template match="dbk:*">
+    <xsl:message terminate="no">
+      <xsl:text>DocBook element unrecognized by XSLT: &lt;</xsl:text>
+      <xsl:value-of select="name(.)"/>
+      <xsl:text>&gt;</xsl:text>
+    </xsl:message>
   </xsl:template>
 </xsl:stylesheet>

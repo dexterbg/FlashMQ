@@ -8,22 +8,33 @@
 #include "mainappinthread.h"
 
 #define REGISTER_FUNCTION(name) registerFunction(#name, std::bind(&MainTests::name, this))
+#define REGISTER_FUNCTION2(name, server, internet) registerFunction(#name, std::bind(&MainTests::name, this), server, internet)
+#define REGISTER_FUNCTION3(name) registerFunction(#name, std::bind(&MainTests::name, this), false, false)
+
+struct TestFunction
+{
+    std::function<void()> f;
+    bool requiresServer = true;
+    bool requiresInternet = false;
+};
 
 class MainTests
 {
     friend class TestInitializer;
 
-    std::unique_ptr<MainAppInThread> mainApp;
     std::shared_ptr<ThreadData> dummyThreadData;
+    std::unique_ptr<MainAppInThread> mainApp;
+    Settings settings;
+    std::shared_ptr<PluginLoader> pluginLoader = std::make_shared<PluginLoader>();
 
-    std::map<std::string, std::function<void()>> testFunctions;
+    std::map<std::string, TestFunction> testFunctions;
 
     void testAsserts();
 
-    void initBeforeEachTest(const std::vector<std::string> &args);
-    void initBeforeEachTest();
+    void initBeforeEachTest(const std::vector<std::string> &args, bool startServer=true);
+    void initBeforeEachTest(bool startServer=true);
     void cleanupAfterEachTest();
-    void registerFunction(const std::string &name, std::function<void()> f);
+    void registerFunction(const std::string &name, std::function<void ()> f, bool requiresServer=true, bool requiresInternet=false);
 
     // Compatability for porting the tests away from Qt. The function names are too vague so want to phase them out.
     void init(const std::vector<std::string> &args) { initBeforeEachTest(args);}
@@ -39,6 +50,7 @@ class MainTests
     void test_circbuf_unwrapped_doubling();
     void test_circbuf_wrapped_doubling();
     void test_circbuf_full_wrapped_buffer_doubling();
+    void test_cirbuf_vector_methods();
 
     void test_validSubscribePath();
 
@@ -49,6 +61,7 @@ class MainTests
     void test_retained_double_set();
     void test_retained_mode_drop();
     void test_retained_mode_downgrade();
+    void test_retained_mode_no_retain();
     void test_retained_changed();
     void test_retained_removed();
     void test_retained_tree();
@@ -60,6 +73,8 @@ class MainTests
     void testRetainedParentOfWildcard();
     void testRetainedWildcard();
     void testRetainedAclReadCheck();
+    void testRetainHandlingDontGiveRetain();
+    void testRetainHandlingDontGiveRetainOnExistingSubscription();
 
     void test_various_packet_sizes();
 
@@ -90,6 +105,7 @@ class MainTests
     void testSavingSessions();
 
     void testParsePacket();
+    void testbufferToMqttPacketsFuzz();
 
     void testDowngradeQoSOnSubscribeQos2to2();
     void testDowngradeQoSOnSubscribeQos2to1();
@@ -101,6 +117,7 @@ class MainTests
     void testNotMessingUpQosLevels();
 
     void testUnSubscribe();
+    void testUnsubscribeNonExistingWildcard();
 
     void testBasicsWithFlashMQTestClient();
 
@@ -121,6 +138,10 @@ class MainTests
     void testDisabledWills();
     void testMqtt5DelayedWillsDisabled();
 
+    void testStringDistances();
+    void testConfigSuggestion();
+    void testFlags();
+
 
     void testIncomingTopicAlias();
     void testOutgoingTopicAlias();
@@ -130,6 +151,7 @@ class MainTests
     void testReceivingRetainedMessageWithQoS();
 
     void testQosDowngradeOnOfflineClients();
+    void testPacketOrderOnSessionPickup();
 
     void testUserProperties();
 
@@ -171,6 +193,9 @@ class MainTests
     void testExtendedReAuthTwoStep();
     void testExtendedReAuthFail();
     void testSimpleAuthAsync();
+    void testFailedAsyncClientCrashOnSession();
+    void testAsyncWithImmediateFollowUpPackets();
+    void testAsyncWithException();
     void testPluginAuthFail();
     void testPluginAuthSucceed();
     void testPluginOnDisconnect();
@@ -186,6 +211,7 @@ class MainTests
     void testDontUpgradeWildcardDenyMode();
     void testAlsoDontApproveOnErrorInPluginWithWildcardDenyMode();
     void testDenyWildcardSubscription();
+    void testUserPropertiesPresent();
 
     void testPublishToItself();
     void testNoLocalPublishToItself();
@@ -208,11 +234,37 @@ class MainTests
 
     void forkingTestForkingTestServer();
 
+    void testStringValuesParsing();
+    void testStringValuesParsingEscaping();
+    void testStringValuesFuzz();
+    void testStringValuesInvalid();
+    void testPreviouslyValidConfigFile();
+
+    void forkingTestSaveAndLoadDelayedWill();
+
+    void testNoCopy();
+    void testSessionTakeoverOtherUsername();
+    void testCorrelationData();
+    void testSubscriptionIdOnlineClient();
+    void testSubscriptionIdOfflineClient();
+    void testSubscriptionIdRetainedMessages();
+    void testSubscriptionIdSharedSubscriptions();
+    void testSubscriptionIdChange();
+    void testSubscriptionIdOverlappingSubscriptions();
+
+    void forkingTestBridgeWithLocalAndRemotePrefix();
+    void forkingTestBridgePrefixesOtherClientsUnaffected();
+    void forkingTestBridgeWithOnlyRemotePrefix();
+    void forkingTestBridgeWithOnlyLocalPrefix();
+    void forkingTestBridgeOutgoingTopicEqualsPrefix();
+    void forkingTestBridgeIncomingTopicEqualsPrefix();
+    void forkingTestBridgeZWithLocalAndRemotePrefixRetained();
+    void forkingTestBridgeWithLocalAndRemotePrefixQueuedQoS();
 
 public:
     MainTests();
 
-    bool test(const std::vector<std::string> &tests);
+    bool test(bool skip_tests_with_internet, bool skip_server_tests, const std::vector<std::string> &tests);
 };
 
 #endif // MAINTESTS_H

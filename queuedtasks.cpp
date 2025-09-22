@@ -24,7 +24,7 @@ QueuedTasks::QueuedTasks()
 
 }
 
-uint32_t QueuedTasks::addTask(std::function<void ()> f, uint32_t delayInMs)
+uint32_t QueuedTasks::addTask(std::function<void ()> f, uint32_t delayInMs, bool repeat)
 {
     std::chrono::time_point<std::chrono::steady_clock> when = std::chrono::steady_clock::now() + std::chrono::milliseconds(delayInMs);
 
@@ -38,10 +38,10 @@ uint32_t QueuedTasks::addTask(std::function<void ()> f, uint32_t delayInMs)
     t.id = id;
     t.f = inserted;
     t.when = when;
+    t.interval = std::chrono::milliseconds(delayInMs);
+    t.repeat = repeat;
 
     queuedTasks.insert(t);
-
-    next = std::min(next, when);
 
     return id;
 }
@@ -53,9 +53,10 @@ void QueuedTasks::eraseTask(uint32_t id)
 
 uint32_t QueuedTasks::getTimeTillNext() const
 {
-    if (__builtin_expect(tasks.empty(), 1))
+    if (__builtin_expect(queuedTasks.empty(), 1))
         return std::numeric_limits<uint32_t>::max();
 
+    std::chrono::time_point<std::chrono::steady_clock> next = queuedTasks.begin()->when;
     std::chrono::milliseconds x = std::chrono::duration_cast<std::chrono::milliseconds>(next - std::chrono::steady_clock::now());
     std::chrono::milliseconds y = std::max<std::chrono::milliseconds>(std::chrono::milliseconds(0), x);
     return y.count();
@@ -63,40 +64,44 @@ uint32_t QueuedTasks::getTimeTillNext() const
 
 void QueuedTasks::performAll()
 {
-    next = std::chrono::time_point<std::chrono::steady_clock>::max();
     const auto now = std::chrono::steady_clock::now();
 
-    std::list<std::shared_ptr<std::function<void()>>> copiedTasks;
+    std::vector<std::shared_ptr<std::function<void()>>> functions;
 
-    auto _pos = queuedTasks.begin();
-    while (_pos != queuedTasks.end())
+    for (auto pos = queuedTasks.begin(); pos != queuedTasks.end(); )
     {
-        auto pos = _pos;
-        _pos++;
-
-        if (pos->when > now)
+        if (pos->when > now || functions.size() > 0xFFFF)
         {
-            next = pos->when;
             break;
         }
 
-        const uint32_t id = pos->id;
-        std::shared_ptr<std::function<void()>> queued_f = pos->f.lock();
-        queuedTasks.erase(pos);
+        const auto cur = pos++;
 
-        auto tpos = tasks.find(id);
-        if (tpos != tasks.end() && queued_f == tpos->second)
+        const auto tpos = tasks.find(cur->id);
+        if (tpos != tasks.end() && cur->f.lock() == tpos->second)
         {
-            copiedTasks.push_back(tpos->second);
-            tasks.erase(tpos); // TODO: allow repeatable tasks?
+            functions.push_back(tpos->second);
+
+            if (cur->repeat)
+            {
+                QueuedTask requeue = *cur;
+                requeue.when = std::chrono::steady_clock::now() + requeue.interval;
+                queuedTasks.insert(requeue);
+            }
+            else
+            {
+                tasks.erase(tpos);
+            }
         }
+
+        queuedTasks.erase(cur);
     }
 
-    for(std::shared_ptr<std::function<void()>> &f : copiedTasks)
+    for(const std::shared_ptr<std::function<void()>> &f : functions)
     {
         try
         {
-            if (!f)
+            if (!f || !*f)
                 continue;
 
             f->operator()();
@@ -107,6 +112,12 @@ void QueuedTasks::performAll()
             logger->logf(LOG_ERR, "Error in delayed task: %s", ex.what());
         }
     }
+}
+
+void QueuedTasks::clear()
+{
+    queuedTasks.clear();
+    tasks.clear();
 }
 
 

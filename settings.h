@@ -16,16 +16,22 @@ See LICENSE for license details.
 #include <limits>
 #include <optional>
 
+#include "enums.h"
 #include "mosquittoauthoptcompatwrap.h"
 #include "listener.h"
 #include "network.h"
 #include "bridgeconfig.h"
+#include "flags.h"
 
 #define ABSOLUTE_MAX_PACKET_SIZE 268435455
+#define HEARTBEAT_INTERVAL 1000
+#define OVERLOAD_LOGS_MUTE_AFTER_LINES 5000
 
 enum class RetainedMessagesMode
 {
     Enabled,
+    EnabledWithoutPersistence,
+    EnabledWithoutRetaining,
     Downgrade,
     Drop,
     DisconnectWithError
@@ -34,7 +40,8 @@ enum class RetainedMessagesMode
 enum class SharedSubscriptionTargeting
 {
     RoundRobin,
-    SenderHash
+    SenderHash,
+    First
 };
 
 enum class WildcardSubscriptionDenyMode
@@ -43,6 +50,15 @@ enum class WildcardSubscriptionDenyMode
     DenyRetainedOnly
 };
 
+enum class PersistenceDataToSave
+{
+    SessionsAndSubscriptions = 1,
+    RetainedMessages = 2,
+    BridgeInfo = 3
+};
+
+void checkUniqueBridgeNames(const std::list<BridgeConfig> &bridges);
+
 class Settings
 {
     friend class ConfigFileParser;
@@ -50,9 +66,7 @@ class Settings
     AuthOptCompatWrap authOptCompatWrap;
     std::unordered_map<std::string, std::string> flashmqpluginOpts;
 
-    std::list<std::shared_ptr<BridgeConfig>> bridges;
-
-    void checkUniqueBridgeNames() const;
+    std::list<BridgeConfig> bridges;
 
 public:
     // Actual config options with their defaults.
@@ -64,11 +78,14 @@ public:
     bool pluginSerializeInit = false;
     bool pluginSerializeAuthChecks = false;
     bool logSubscriptions = false;
+    bool subscriptionIdentifierEnabled = true;
     int clientInitialBufferSize = 1024; // Must be power of 2
     uint32_t maxPacketSize = ABSOLUTE_MAX_PACKET_SIZE;
     uint32_t clientMaxWriteBufferSize = 1048576;
     uint16_t maxIncomingTopicAliasValue = 65535;
     uint16_t maxOutgoingTopicAliasValue = 65535;
+    uint8_t maxQos = 2;
+    Mqtt3QoSExceedAction mqtt3QoSExceedAction = Mqtt3QoSExceedAction::Disconnect;
 #ifdef TESTING
     std::optional<bool> logDebug;
     LogLevel logLevel = LogLevel::Debug;
@@ -81,7 +98,7 @@ public:
     bool allowAnonymous = false;
     int rlimitNoFile = 1000000;
     uint32_t expireSessionsAfterSeconds = 1209600;
-    uint32_t expireRetainedMessagesAfterSeconds = std::numeric_limits<uint32_t>::max();
+    std::chrono::seconds expireRetainedMessagesAfterSeconds = std::chrono::seconds(std::numeric_limits<int32_t>::max());
     int pluginTimerPeriod = 60;
     std::string storageDir;
     int threadCount = 0;
@@ -89,12 +106,20 @@ public:
     uint maxQosBytesPendingPerClient = 65536;
     bool willsEnabled = true;
     uint32_t retainedMessagesDeliveryLimit = 2048;
+    std::chrono::seconds subscriptionNodeLifetime = std::chrono::seconds(3600);
     uint32_t retainedMessagesNodeLimit = std::numeric_limits<uint32_t>::max();
+    std::chrono::seconds retainedMessageNodeLifetime = std::chrono::seconds(0);
     RetainedMessagesMode retainedMessagesMode = RetainedMessagesMode::Enabled;
     SharedSubscriptionTargeting sharedSubscriptionTargeting = SharedSubscriptionTargeting::RoundRobin;
     uint16_t minimumWildcardSubscriptionDepth = 0;
     WildcardSubscriptionDenyMode wildcardSubscriptionDenyMode = WildcardSubscriptionDenyMode::DenyAll;
     bool zeroByteUsernameIsAnonymous = false;
+    std::chrono::milliseconds maxEventLoopDrift = std::chrono::milliseconds(2000);
+    OverloadMode overloadMode = OverloadMode::Log;
+    std::chrono::milliseconds setRetainedMessageDeferTimeout = std::chrono::milliseconds(0);
+    std::chrono::milliseconds setRetainedMessageDeferTimeoutSpread = std::chrono::milliseconds(1000);
+    std::chrono::seconds saveStateInterval = std::chrono::seconds(3623);
+    Flags<PersistenceDataToSave> persistenceDataToSave;
     std::list<std::shared_ptr<Listener>> listeners; // Default one is created later, when none are defined.
 
     std::list<Network> setRealIpFrom;
@@ -105,6 +130,7 @@ public:
     std::string getRetainedMessagesDBFile() const;
     std::string getSessionsDBFile() const;
     std::string getBridgeNamesDBFile() const;
+    std::string getGeneratedShareNamesFilePath() const;
 
     uint32_t getExpireSessionAfterSeconds() const;
 
@@ -112,7 +138,9 @@ public:
     bool matchAddrWithSetRealIpFrom(const struct sockaddr_in6 *addr) const;
     bool matchAddrWithSetRealIpFrom(const struct sockaddr_in *addr) const;
 
-    std::list<std::shared_ptr<BridgeConfig>> stealBridges();
+    std::list<BridgeConfig> stealBridges();
+
+    Settings();
 };
 
 #endif // SETTINGS_H

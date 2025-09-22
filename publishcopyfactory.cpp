@@ -30,49 +30,55 @@ PublishCopyFactory::PublishCopyFactory(Publish *publish) :
 
 }
 
-MqttPacket *PublishCopyFactory::getOptimumPacket(const uint8_t max_qos, const ProtocolVersion protocolVersion, uint16_t topic_alias, bool skip_topic)
+MqttPacket *PublishCopyFactory::getOptimumPacket(
+    const uint8_t max_qos, const ProtocolVersion protocolVersion, uint16_t topic_alias, bool skip_topic, uint32_t subscriptionIdentifier,
+    const std::optional<std::string> &topic_override)
 {
     const uint8_t actualQos = getEffectiveQos(max_qos);
 
     if (packet)
     {
-        if (protocolVersion >= ProtocolVersion::Mqtt5 && (packet->containsClientSpecificProperties() || topic_alias > 0))
+        // The incoming topic alias is not relevant after initial conversion and it should not propagate.
+        assert(packet->getPublishData().topicAlias == 0);
+
+        // The incoming packet should not have a subscription identifier stored in it.
+        assert(packet->getPublishData().subscriptionIdentifier == 0);
+
+        // When the packet contains an data specific to the receiver, we don't cache it.
+        if (topic_override || (protocolVersion >= ProtocolVersion::Mqtt5 && topic_alias > 0) || subscriptionIdentifier > 0)
         {
-            Publish newPublish(packet->getPublishData());
-            newPublish.qos = actualQos;
-            newPublish.topicAlias = topic_alias;
-            newPublish.skipTopic = skip_topic;
-            this->oneShotPacket = std::make_unique<MqttPacket>(protocolVersion, newPublish);
-            return this->oneShotPacket.get();
+            this->oneShotPacket.emplace(protocolVersion, packet->getPublishData(), actualQos, topic_alias, skip_topic, subscriptionIdentifier, topic_override);
+            return &*this->oneShotPacket;
         }
 
-        if (packet->getProtocolVersion() == protocolVersion && static_cast<bool>(orgQos) == static_cast<bool>(actualQos) && !packet->isAlteredByPlugin())
+        const int layout_key_target = getPublishLayoutCompareKey(protocolVersion, actualQos);
+
+        if (!packet->biteArrayCannotBeReused() && getPublishLayoutCompareKey(packet->getProtocolVersion(), orgQos) == layout_key_target)
         {
             return packet;
         }
 
-        const int cache_key = (static_cast<uint8_t>(protocolVersion) * 10) + actualQos;
-        std::unique_ptr<MqttPacket> &cachedPack = constructedPacketCache[cache_key];
+        // Note that this cache also possibly contains the expiration interval, but because we're only hitting this block for on-line
+        // publishers, the interval has not decreased and is fine.
+        std::optional<MqttPacket> &cachedPack = constructedPacketCache[layout_key_target];
 
         if (!cachedPack)
         {
-            Publish newPublish(packet->getPublishData());
-            newPublish.qos = actualQos;
-            cachedPack = std::make_unique<MqttPacket>(protocolVersion, newPublish);
+            // Don't include arguments that are not part of the cache key.
+            cachedPack.emplace(protocolVersion, packet->getPublishData(), actualQos, 0, false, 0, std::optional<std::string>());
         }
 
-        return cachedPack.get();
+        return &*cachedPack;
     }
 
     // Getting an instance of a Publish object happens at least on retained messages, will messages and SYS topics. It's low traffic, anyway.
     assert(publish);
 
-    publish->qos = actualQos;
-    publish->topicAlias = topic_alias;
-    publish->skipTopic = skip_topic;
+    // The incoming topic alias is not relevant after initial conversion and it should not propagate.
+    assert(publish->topicAlias == 0);
 
-    this->oneShotPacket = std::make_unique<MqttPacket>(protocolVersion, *publish);
-    return this->oneShotPacket.get();
+    this->oneShotPacket.emplace(protocolVersion, *publish, actualQos, topic_alias, skip_topic, subscriptionIdentifier, topic_override);
+    return &*this->oneShotPacket;
 }
 
 uint8_t PublishCopyFactory::getEffectiveQos(uint8_t max_qos) const
@@ -131,7 +137,7 @@ bool PublishCopyFactory::getRetain() const
  * It being a public function, the idea is that it's only needed for creating publish objects for storing QoS messages for off-line
  * clients. For on-line clients, you're always making a packet (with getOptimumPacket()).
  */
-Publish PublishCopyFactory::getNewPublish(uint8_t new_max_qos, bool retainAsPublished) const
+Publish PublishCopyFactory::getNewPublish(uint8_t new_max_qos, bool retainAsPublished, uint32_t subscriptionIdentifier) const
 {
     // (At time of writing) we only need to construct new publishes for QoS (because we're storing QoS publishes for offline clients). If
     // you're doing it elsewhere, it's a bug.
@@ -147,6 +153,7 @@ Publish PublishCopyFactory::getNewPublish(uint8_t new_max_qos, bool retainAsPubl
         Publish p(packet->getPublishData());
         p.qos = actualQos;
         p.retain = getEffectiveRetain(retainAsPublished);
+        p.subscriptionIdentifier = subscriptionIdentifier;
         return p;
     }
 
@@ -156,13 +163,6 @@ Publish PublishCopyFactory::getNewPublish(uint8_t new_max_qos, bool retainAsPubl
     p.qos = actualQos;
     p.retain = getEffectiveRetain(retainAsPublished);
     return p;
-}
-
-std::shared_ptr<Client> PublishCopyFactory::getSender()
-{
-    if (packet)
-        return packet->getSender();
-    return std::shared_ptr<Client>(0);
 }
 
 const std::vector<std::pair<std::string, std::string> > *PublishCopyFactory::getUserProperties() const
@@ -177,8 +177,46 @@ const std::vector<std::pair<std::string, std::string> > *PublishCopyFactory::get
     return publish->getUserProperties();
 }
 
-void PublishCopyFactory::setSharedSubscriptionHashKey(size_t hash)
+const std::optional<std::string> &PublishCopyFactory::getCorrelationData() const
 {
-    this->sharedSubscriptionHashKey = hash;
+    if (packet)
+        return packet->getCorrelationData();
+
+    assert(publish);
+    return publish->correlationData;
 }
+
+const std::optional<std::string> &PublishCopyFactory::getResponseTopic() const
+{
+    if (packet)
+        return packet->getResponseTopic();
+
+    assert(publish);
+    return publish->responseTopic;
+}
+
+int PublishCopyFactory::getPublishLayoutCompareKey(ProtocolVersion pv, uint8_t qos)
+{
+    int key = 0;
+
+    switch (pv)
+    {
+    case ProtocolVersion::None:
+        key = 0;
+        break;
+    case ProtocolVersion::Mqtt31:
+    case ProtocolVersion::Mqtt311:
+        key = 1;
+        break;
+    case ProtocolVersion::Mqtt5:
+        key = 2;
+        break;
+    default:
+        key = 3;
+    }
+
+    key = (key * 10) + static_cast<bool>(qos);
+    return key;
+}
+
 

@@ -10,33 +10,30 @@
 void MainTests::testSharedSubscribersUnit()
 {
     Settings settings;
-    PluginLoader pluginLoader;
+    std::shared_ptr<PluginLoader> pluginLoader = std::make_shared<PluginLoader>();
     std::shared_ptr<ThreadData> t(new ThreadData(0, settings, pluginLoader));
 
-    // Kind of a hack...
-    Authentication auth(settings);
-    ThreadGlobals::assign(&auth);
-    ThreadGlobals::assignThreadData(t.get());
+    ThreadGlobals::assignThreadData(t);
 
-    std::shared_ptr<Client> c1(new Client(0, t, nullptr, false, false, nullptr, settings, false));
-    c1->setClientProperties(ProtocolVersion::Mqtt5, "clientid1", "user1", true, 60);
+    std::shared_ptr<Client> c1(new Client(ClientType::Normal, 0, t, FmqSsl(), ConnectionProtocol::Mqtt, false, nullptr, settings, false));
+    c1->setClientProperties(ProtocolVersion::Mqtt5, "clientid1", {}, "user1", true, 60);
 
-    std::shared_ptr<Client> c2(new Client(0, t, nullptr, false, false, nullptr, settings, false));
-    c2->setClientProperties(ProtocolVersion::Mqtt5, "clientid2", "user2", true, 60);
+    std::shared_ptr<Client> c2(new Client(ClientType::Normal, 0, t, FmqSsl(), ConnectionProtocol::Mqtt, false, nullptr, settings, false));
+    c2->setClientProperties(ProtocolVersion::Mqtt5, "clientid2", {}, "user2", true, 60);
 
-    std::shared_ptr<Client> c3(new Client(0, t, nullptr, false, false, nullptr, settings, false));
-    c3->setClientProperties(ProtocolVersion::Mqtt5, "clientid3", "user3", true, 60);
+    std::shared_ptr<Client> c3(new Client(ClientType::Normal, 0, t, FmqSsl(), ConnectionProtocol::Mqtt, false, nullptr, settings, false));
+    c3->setClientProperties(ProtocolVersion::Mqtt5, "clientid3", {}, "user3", true, 60);
 
-    std::shared_ptr<Session> ses1 = std::make_shared<Session>();
+    std::shared_ptr<Session> ses1 = std::make_shared<Session>(c1->getClientId(), c1->getUsername(), std::optional<std::string>());
     ses1->assignActiveConnection(c1);
 
-    std::shared_ptr<Session> ses2 = std::make_shared<Session>();
+    std::shared_ptr<Session> ses2 = std::make_shared<Session>(c2->getClientId(), c2->getUsername(), std::optional<std::string>());
     ses2->assignActiveConnection(c2);
 
-    std::shared_ptr<Session> ses3 = std::make_shared<Session>();
+    std::shared_ptr<Session> ses3 = std::make_shared<Session>(c3->getClientId(), c3->getUsername(), std::optional<std::string>());
     ses3->assignActiveConnection(c3);
 
-    SharedSubscribers s;
+    SharedSubscribers s("dummy", {});
 
     s[ses1->getClientId()].session = ses1;
     MYCASTCOMPARE(s.members.size(), 1);
@@ -95,16 +92,41 @@ void MainTests::testSharedSubscribers()
     receiver1.waitForMessageCount(1);
     receiver2.waitForMessageCount(1);
 
-    MYCASTCOMPARE(receiver1.receivedPublishes.size(), 1);
-    MYCASTCOMPARE(receiver2.receivedPublishes.size(), 1);
+    {
+        auto ro1 = receiver1.receivedObjects.lock();
+        auto ro2 = receiver2.receivedObjects.lock();
 
-    int rain = std::count_if(receiver1.receivedPublishes.begin(), receiver1.receivedPublishes.end(),
-                             [](const MqttPacket &pack) { return pack.getPayloadCopy() == "rainy day";});
-    int sun = std::count_if(receiver2.receivedPublishes.begin(), receiver2.receivedPublishes.end(),
-                            [](const MqttPacket &pack) { return pack.getPayloadCopy() == "sunny day";});
+        MYCASTCOMPARE(ro1->receivedPublishes.size(), 1);
+        MYCASTCOMPARE(ro2->receivedPublishes.size(), 1);
 
-    QCOMPARE(rain, 1);
-    QCOMPARE(sun, 1);
+        int rain = std::count_if(ro1->receivedPublishes.begin(), ro1->receivedPublishes.end(),
+                                 [](const MqttPacket &pack) { return pack.getPayloadCopy() == "rainy day";});
+        int sun = std::count_if(ro2->receivedPublishes.begin(), ro2->receivedPublishes.end(),
+                                [](const MqttPacket &pack) { return pack.getPayloadCopy() == "sunny day";});
+
+        QCOMPARE(rain, 1);
+        QCOMPARE(sun, 1);
+    }
+
+    receiver1.unsubscribe("$share/ahTahHu5/one/two/three");
+
+    receiver1.clearReceivedLists();
+    receiver2.clearReceivedLists();
+
+    sender.publish("one/two/three", "received by one", 1);
+    sender.publish("one/two/three", "received by one", 1);
+
+    receiver2.waitForMessageCount(2);
+
+    {
+        auto ro1 = receiver1.receivedObjects.lock();
+        auto ro2 = receiver2.receivedObjects.lock();
+
+        MYCASTCOMPARE(ro1->receivedPublishes.size(), 0);
+        MYCASTCOMPARE(ro2->receivedPublishes.size(), 2);
+
+        QCOMPARE(ro2->receivedPublishes.at(0).getPayloadCopy(), "received by one");
+    }
 }
 
 void MainTests::testDisconnectedSharedSubscribers()
@@ -137,12 +159,15 @@ void MainTests::testDisconnectedSharedSubscribers()
     receiver1.waitForMessageCount(1);
     receiver3.waitForMessageCount(1);
 
-    MYCASTCOMPARE(receiver1.receivedPublishes.size(), 1);
-    MYCASTCOMPARE(receiver3.receivedPublishes.size(), 1);
+    auto ro1 = receiver1.receivedObjects.lock();
+    auto ro3 = receiver3.receivedObjects.lock();
 
-    int rain = std::count_if(receiver1.receivedPublishes.begin(), receiver1.receivedPublishes.end(),
+    MYCASTCOMPARE(ro1->receivedPublishes.size(), 1);
+    MYCASTCOMPARE(ro3->receivedPublishes.size(), 1);
+
+    int rain = std::count_if(ro1->receivedPublishes.begin(), ro1->receivedPublishes.end(),
                              [](const MqttPacket &pack) { return pack.getPayloadCopy() == "rainy day";});
-    int sun = std::count_if(receiver3.receivedPublishes.begin(), receiver3.receivedPublishes.end(),
+    int sun = std::count_if(ro3->receivedPublishes.begin(), ro3->receivedPublishes.end(),
                             [](const MqttPacket &pack) { return pack.getPayloadCopy() == "sunny day";});
 
     QCOMPARE(rain, 1);
@@ -179,12 +204,15 @@ void MainTests::testUnsubscribedSharedSubscribers()
     receiver1.waitForMessageCount(1);
     receiver3.waitForMessageCount(1);
 
-    MYCASTCOMPARE(receiver1.receivedPublishes.size(), 1);
-    MYCASTCOMPARE(receiver3.receivedPublishes.size(), 1);
+    auto ro1 = receiver1.receivedObjects.lock();
+    auto ro3 = receiver3.receivedObjects.lock();
 
-    int rain = std::count_if(receiver1.receivedPublishes.begin(), receiver1.receivedPublishes.end(),
+    MYCASTCOMPARE(ro1->receivedPublishes.size(), 1);
+    MYCASTCOMPARE(ro3->receivedPublishes.size(), 1);
+
+    int rain = std::count_if(ro1->receivedPublishes.begin(), ro1->receivedPublishes.end(),
                              [](const MqttPacket &pack) { return pack.getPayloadCopy() == "rainy day";});
-    int sun = std::count_if(receiver3.receivedPublishes.begin(), receiver3.receivedPublishes.end(),
+    int sun = std::count_if(ro3->receivedPublishes.begin(), ro3->receivedPublishes.end(),
                             [](const MqttPacket &pack) { return pack.getPayloadCopy() == "sunny day";});
 
     QCOMPARE(rain, 1);
@@ -244,12 +272,15 @@ void MainTests::testSharedSubscribersSurviveRestart()
     receiver1.waitForMessageCount(1);
     receiver2.waitForMessageCount(1);
 
-    MYCASTCOMPARE(receiver1.receivedPublishes.size(), 1);
-    MYCASTCOMPARE(receiver2.receivedPublishes.size(), 1);
+    auto ro1 = receiver1.receivedObjects.lock();
+    auto ro2 = receiver2.receivedObjects.lock();
 
-    int rain = std::count_if(receiver1.receivedPublishes.begin(), receiver1.receivedPublishes.end(),
+    MYCASTCOMPARE(ro1->receivedPublishes.size(), 1);
+    MYCASTCOMPARE(ro2->receivedPublishes.size(), 1);
+
+    int rain = std::count_if(ro1->receivedPublishes.begin(), ro1->receivedPublishes.end(),
                              [](const MqttPacket &pack) { return pack.getPayloadCopy() == "rainy day";});
-    int sun = std::count_if(receiver2.receivedPublishes.begin(), receiver2.receivedPublishes.end(),
+    int sun = std::count_if(ro2->receivedPublishes.begin(), ro2->receivedPublishes.end(),
                             [](const MqttPacket &pack) { return pack.getPayloadCopy() == "sunny day";});
 
     QCOMPARE(rain, 1);
@@ -278,5 +309,7 @@ void MainTests::testSharedSubscriberDoesntGetRetainedMessages()
 
     usleep(250000);
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 0);
+    auto ro = receiver.receivedObjects.lock();
+
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 0);
 }

@@ -9,12 +9,13 @@ See LICENSE for license details.
 */
 
 #include "flashmq_plugin.h"
+#include "flashmq_plugin_deprecated.h"
 
 #include "logger.h"
 #include "threaddata.h"
 #include "threadglobals.h"
 #include "subscriptionstore.h"
-#include "mainapp.h"
+#include "globals.h"
 #include "utils.h"
 
 void flashmq_logf(int level, const char *str, ...)
@@ -27,9 +28,12 @@ void flashmq_logf(int level, const char *str, ...)
     va_end(valist);
 }
 
+/**
+ * @brief flashmq_plugin_remove_client for previous plugin versions.
+ */
 void flashmq_plugin_remove_client(const std::string &clientid, bool alsoSession, ServerDisconnectReasons reasonCode)
 {
-    std::shared_ptr<SubscriptionStore> store = MainApp::getMainApp()->getSubscriptionStore();
+    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
     std::shared_ptr<Session> session = store->lockSession(clientid);
 
     if (session)
@@ -39,7 +43,12 @@ void flashmq_plugin_remove_client(const std::string &clientid, bool alsoSession,
         if (client)
         {
             ReasonCodes _code = static_cast<ReasonCodes>(reasonCode);
-            client->serverInitiatedDisconnect(_code);
+            std::shared_ptr<ThreadData> td = client->lockThreadData();
+
+            if (td)
+            {
+                td->serverInitiatedDisconnect(client, _code, "Removed from plugin");
+            }
         }
 
         if (alsoSession)
@@ -47,20 +56,80 @@ void flashmq_plugin_remove_client(const std::string &clientid, bool alsoSession,
     }
 }
 
+void flashmq_plugin_remove_client_v4(const std::weak_ptr<Session> &session, bool alsoSession, ServerDisconnectReasons reasonCode)
+{
+    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
+    if (!store) return;
+    std::shared_ptr<Session> session_locked = session.lock();
+    if (!session_locked) return;
+    std::shared_ptr<Client> client = session_locked->makeSharedClient();
+    if (!client) return;
+    std::shared_ptr<ThreadData> td = client->lockThreadData();
+    if (!td) return;
+
+    ReasonCodes _code = static_cast<ReasonCodes>(reasonCode);
+    td->serverInitiatedDisconnect(client, _code, "Removed from plugin");
+
+    if (alsoSession)
+        store->removeSession(session_locked);
+}
+
+/**
+ * @brief flashmq_plugin_remove_subscription for previous plugin versions.
+ */
 void flashmq_plugin_remove_subscription(const std::string &clientid, const std::string &topicFilter)
 {
-    std::shared_ptr<SubscriptionStore> store = MainApp::getMainApp()->getSubscriptionStore();
+    if (!(isValidUtf8(topicFilter) && isValidSubscribePath(topicFilter)))
+        throw std::runtime_error("Unsubscribing from plugin failed: invalid topic filter: " + topicFilter);
+
+    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
     std::shared_ptr<Session> session = store->lockSession(clientid);
+    if (!session) return;
 
-    if (session)
-    {
-        std::shared_ptr<Client> client = session->makeSharedClient();
+    std::vector<std::string> subtopics = splitTopic(topicFilter);
+    std::string shareName;
+    std::string _;
+    parseSubscriptionShare(subtopics, shareName, _);
 
-        if (client)
-        {
-            store->removeSubscription(client, topicFilter);
-        }
-    }
+    store->removeSubscription(session, subtopics, shareName);
+}
+
+void flashmq_plugin_remove_subscription_v4(const std::weak_ptr<Session> &session, const std::string &topicFilter)
+{
+    if (!(isValidUtf8(topicFilter) && isValidSubscribePath(topicFilter)))
+        throw std::runtime_error("Unsubscribing from plugin failed: invalid topic filter: " + topicFilter);
+
+    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
+    std::shared_ptr<Session> session_locked = session.lock();
+    if (!session_locked) return;
+
+    std::vector<std::string> subtopics = splitTopic(topicFilter);
+    std::string shareName;
+    std::string _;
+    parseSubscriptionShare(subtopics, shareName, _);
+
+    store->removeSubscription(session_locked, subtopics, shareName);
+}
+
+bool flashmq_plugin_add_subscription(
+    const std::weak_ptr<Session> &session, const std::string &topicFilter, uint8_t qos, bool noLocal, bool retainAsPublished,
+    const uint32_t subscriptionIdentifier)
+{
+    if (!(isValidUtf8(topicFilter) && isValidSubscribePath(topicFilter)))
+        throw std::runtime_error("Subscribing from plugin failed: invalid topic filter: " + topicFilter);
+
+    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
+    if (!store) return false;
+    std::shared_ptr<Session> session_locked = session.lock();
+    if (!session_locked) return false;
+
+    std::vector<std::string> subtopics = splitTopic(topicFilter);
+    std::string shareName;
+    std::string topicDummy;
+    parseSubscriptionShare(subtopics, shareName, topicDummy);
+
+    const AddSubscriptionType result = store->addSubscription(session_locked, subtopics, qos, noLocal, retainAsPublished, shareName, subscriptionIdentifier);
+    return result == AddSubscriptionType::Invalid ? false : true;
 }
 
 void flashmq_continue_async_authentication(const std::weak_ptr<Client> &client, AuthResult result, const std::string &authMethod, const std::string &returnData)
@@ -87,41 +156,33 @@ void flashmq_publish_message(const std::string &topic, const uint8_t qos, const 
 
     if (userProperties)
     {
-        pub.constructPropertyBuilder();
-
         for (const std::pair<std::string, std::string> &pair : *userProperties)
         {
-            std::string key = pair.first;
-            std::string value = pair.second;
-            pub.propertyBuilder->writeUserProperty(std::move(key), std::move(value));
+            pub.addUserProperty(pair.first, pair.second);
         }
     }
 
     if (expiryInterval)
     {
-        pub.constructPropertyBuilder();
-        pub.propertyBuilder->writeMessageExpiryInterval(expiryInterval);
+        pub.setExpireAfter(expiryInterval);
     }
 
     if (responseTopic)
     {
-        pub.constructPropertyBuilder();
-        pub.propertyBuilder->writeResponseTopic(*responseTopic);
+        pub.responseTopic = *responseTopic;
     }
 
     if (correlationData)
     {
-        pub.constructPropertyBuilder();
-        pub.propertyBuilder->writeCorrelationData(*correlationData);
+        pub.correlationData = *correlationData;
     }
 
     if (contentType)
     {
-        pub.constructPropertyBuilder();
-        pub.propertyBuilder->writeContentType(*contentType);
+        pub.contentType = *contentType;
     }
 
-    std::shared_ptr<SubscriptionStore> store = MainApp::getMainApp()->getSubscriptionStore();
+    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
 
     if (pub.retain)
     {
@@ -129,30 +190,61 @@ void flashmq_publish_message(const std::string &topic, const uint8_t qos, const 
     }
 
     PublishCopyFactory factory(&pub);
-    store->queuePacketAtSubscribers(factory, "");
+    store->queuePacketAtSubscribers(factory, "", {});
 }
 
 
 
 void flashmq_get_client_address(const std::weak_ptr<Client> &client, std::string *text, FlashMQSockAddr *addr)
 {
+    if (addr)
+    {
+        std::memset(addr, 0, sizeof(FlashMQSockAddr));
+    }
+
     std::shared_ptr<Client> c = client.lock();
 
     if (!c)
         return;
 
-    const struct sockaddr *orgAddr = c->getAddr();
+    const FMQSockaddr &client_addr = c->getAddr();
 
     if (text)
-        *text = sockaddrToString(orgAddr);
+        *text = client_addr.getText();
 
     if (addr)
-        memcpy(addr->getAddr(), orgAddr, addr->getLen());
+    {
+        const socklen_t addrlen_min = std::min<socklen_t>(client_addr.getSize(), sizeof(FlashMQSockAddr));
+        memcpy(addr->getAddr(), client_addr.getData(), addrlen_min);
+    }
+}
+
+void flashmq_get_client_address_v4(const std::weak_ptr<Client> &client, std::string *text, sockaddr *addr, socklen_t *addrlen)
+{
+    if (addr && addrlen)
+        std::memset(addr, 0, *addrlen);
+
+    std::shared_ptr<Client> c = client.lock();
+
+    if (!c)
+        return;
+
+    const FMQSockaddr &client_addr = c->getAddr();
+
+    if (text)
+        *text = client_addr.getText();
+
+    if (addr && addrlen)
+    {
+        const socklen_t addrlen_min = std::min<socklen_t>(client_addr.getSize(), *addrlen);
+        memcpy(addr, client_addr.getData(), addrlen_min);
+        *addrlen = addrlen_min;
+    }
 }
 
 void flashmq_poll_add_fd(int fd, uint32_t events, const std::weak_ptr<void> &p)
 {
-    ThreadData *d = ThreadGlobals::getThreadData();
+    ThreadData *d = ThreadGlobals::getThreadData().get();
 
     if (!d)
         return;
@@ -162,7 +254,7 @@ void flashmq_poll_add_fd(int fd, uint32_t events, const std::weak_ptr<void> &p)
 
 void flashmq_poll_remove_fd(uint32_t fd)
 {
-    ThreadData *d = ThreadGlobals::getThreadData();
+    ThreadData *d = ThreadGlobals::getThreadData().get();
 
     if (!d)
         return;
@@ -182,7 +274,7 @@ constexpr int FlashMQSockAddr::getLen()
 
 uint32_t flashmq_add_task(std::function<void ()> f, uint32_t delay_in_ms)
 {
-    ThreadData *d = ThreadGlobals::getThreadData();
+    std::shared_ptr<ThreadData> d = ThreadGlobals::getThreadData();
 
     if (!d)
         throw std::runtime_error("No thread data?");
@@ -192,10 +284,27 @@ uint32_t flashmq_add_task(std::function<void ()> f, uint32_t delay_in_ms)
 
 void flashmq_remove_task(uint32_t id)
 {
-    ThreadData *d = ThreadGlobals::getThreadData();
+    std::shared_ptr<ThreadData> d = ThreadGlobals::getThreadData();
 
     if (!d)
         return;
 
     d->removeDelayedTask(id);
+}
+
+void flashmq_get_session_pointer(const std::string &clientid, const std::string &username, std::weak_ptr<Session> &sessionOut)
+{
+    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
+    if (!store) return;
+    std::shared_ptr<Session> session = store->lockSession(clientid);
+    if (!session) return;
+    if (session->getUsername() != username) return;
+    sessionOut = session;
+}
+
+void flashmq_get_client_pointer(const std::weak_ptr<Session> &session, std::weak_ptr<Client> &clientOut)
+{
+    std::shared_ptr<Session> sessionLocked = session.lock();
+    if (!sessionLocked) return;
+    clientOut = sessionLocked->makeSharedClient();
 }

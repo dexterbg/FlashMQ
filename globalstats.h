@@ -16,22 +16,19 @@ See LICENSE for license details.
 #include <string>
 
 #include "derivablecounter.h"
+#include "mutexowned.h"
 
 class GlobalStats
 {
-    static GlobalStats *instance;
+    MutexOwned<std::unordered_map<std::string, std::string>> extras;
 
-    std::mutex extras_mutex;
-    std::unordered_map<std::string, std::string> extras;
-
-    GlobalStats();
 public:
-    static GlobalStats *getInstance();
+    GlobalStats();
 
     DerivableCounter socketConnects;
 
     void setExtra(const std::string &topic, const std::string &payload);
-    const std::unordered_map<std::string, std::string> &getExtras() const;
+    std::unordered_map<std::string, std::string> getExtras();
 };
 
 #endif // GLOBALSTATS_H

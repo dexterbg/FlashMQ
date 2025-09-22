@@ -31,14 +31,34 @@ RetainedMessagesDB::RetainedMessagesDB(const std::string &filePath) : Persistenc
 
 }
 
+RetainedMessagesDB::~RetainedMessagesDB()
+{
+    closeFile();
+}
+
 void RetainedMessagesDB::openWrite()
 {
     PersistenceFile::openWrite(MAGIC_STRING_V4);
+
+    this->written_count = 0;
+
+    const int64_t now_epoch = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    logger->log(LOG_DEBUG) << "Saving current time stamp " << now_epoch << " in retained messages DB.";
+    writeInt64(now_epoch);
+
+    length_pos = ftell(f);
+    writeUint32(0);
+
+    char reserved[RESERVED_SPACE_RETAINED_DB_V2];
+    std::memset(reserved, 0, RESERVED_SPACE_RETAINED_DB_V2);
+    writeCheck(reserved, 1, RESERVED_SPACE_RETAINED_DB_V2, f);
 }
 
 void RetainedMessagesDB::openRead()
 {
-    PersistenceFile::openRead();
+    const std::string current_magic_string(MAGIC_STRING_V4);
+
+    PersistenceFile::openRead(current_magic_string);
 
     if (detectedVersionString == MAGIC_STRING_V1)
         readVersion = ReadVersion::v1;
@@ -46,15 +66,48 @@ void RetainedMessagesDB::openRead()
         readVersion = ReadVersion::v2;
     else if (detectedVersionString == MAGIC_STRING_V3)
         readVersion = ReadVersion::v3;
-    else if (detectedVersionString == MAGIC_STRING_V4)
+    else if (detectedVersionString == current_magic_string)
         readVersion = ReadVersion::v4;
     else
         throw std::runtime_error("Unknown file version.");
+
+    bool eofFound = false;
+
+    if (readVersion >= ReadVersion::v4)
+    {
+        const int64_t fileSavedAt = readInt64(eofFound);
+        if (eofFound)
+            throw std::runtime_error("Error reading retained messages file age: eof reached.");
+
+        const int64_t now_epoch = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        persistence_state_age = fileSavedAt > now_epoch ? 0 : now_epoch - fileSavedAt;
+    }
+
+    to_read_count = readUint32(eofFound);
+
+    if (eofFound)
+        throw std::runtime_error("Error reading retained messages file message count: eof reached.");
+
+    fseek(f, RESERVED_SPACE_RETAINED_DB_V2, SEEK_CUR);
 }
 
 void RetainedMessagesDB::closeFile()
 {
+    if (!f)
+        return;
+
+    if (openMode == FileMode::write && length_pos > 0 && written_count > 0)
+    {
+        fseek(f, length_pos, SEEK_SET);
+        writeUint32(written_count);
+    }
+
     PersistenceFile::closeFile();
+}
+
+void RetainedMessagesDB::dontSaveTmpFile()
+{
+    PersistenceFile::dontSaveTmpFile();
 }
 
 /**
@@ -68,19 +121,13 @@ void RetainedMessagesDB::saveData(const std::vector<RetainedMessage> &messages)
 
     CirBuf cirbuf(1024);
 
-    const int64_t now_epoch = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    logger->log(LOG_DEBUG) << "Saving current time stamp " << now_epoch << " in retained messages DB.";
-    writeInt64(now_epoch);
-
-    writeUint32(messages.size());
-
-    char reserved[RESERVED_SPACE_RETAINED_DB_V2];
-    std::memset(reserved, 0, RESERVED_SPACE_RETAINED_DB_V2);
-    writeCheck(reserved, 1, RESERVED_SPACE_RETAINED_DB_V2, f);
-
     for (const RetainedMessage &rm : messages)
     {
-        logger->logf(LOG_DEBUG, "Saving retained message for topic '%s' QoS %d, age %d seconds.", rm.publish.topic.c_str(), rm.publish.qos, rm.publish.getAge());
+        logger->log(LOG_DEBUG)
+            << LOG_DEBUG << "Saving retained message for topic '" << rm.publish.topic << "' QoS " << static_cast<int>(rm.publish.qos)
+            << ", age " << rm.publish.getAge<std::chrono::seconds>().count() << " seconds.";
+
+        this->written_count++;
 
         Publish pcopy(rm.publish);
         MqttPacket pack(ProtocolVersion::Mqtt5, pcopy);
@@ -90,7 +137,7 @@ void RetainedMessagesDB::saveData(const std::vector<RetainedMessage> &messages)
             pack.setPacketId(666);
 
         const uint32_t packSize = pack.getSizeIncludingNonPresentHeader();
-        const uint32_t pubAge = ageFromTimePoint(pcopy.getCreatedAt());
+        const uint32_t pubAge = pcopy.expireInfo ? ageFromTimePoint(pcopy.expireInfo.value().createdAt) : 0;
 
         cirbuf.reset();
         cirbuf.ensureFreeSpace(packSize + 32);
@@ -107,7 +154,7 @@ void RetainedMessagesDB::saveData(const std::vector<RetainedMessage> &messages)
     fflush(f);
 }
 
-std::list<RetainedMessage> RetainedMessagesDB::readData()
+std::list<RetainedMessage> RetainedMessagesDB::readData(size_t max)
 {
     std::list<RetainedMessage> defaultResult;
 
@@ -119,12 +166,12 @@ std::list<RetainedMessage> RetainedMessagesDB::readData()
     if (readVersion == ReadVersion::v2)
         logger->logf(LOG_WARNING, "File '%s' is version 2, an internal development version that was never finalized. Not reading.", getFilePath().c_str());
     if (readVersion == ReadVersion::v3 || readVersion == ReadVersion::v4)
-        return readDataV3V4();
+        return readDataV3V4(max);
 
     return defaultResult;
 }
 
-std::list<RetainedMessage> RetainedMessagesDB::readDataV3V4()
+std::list<RetainedMessage> RetainedMessagesDB::readDataV3V4(size_t max)
 {
     std::list<RetainedMessage> messages;
 
@@ -132,70 +179,54 @@ std::list<RetainedMessage> RetainedMessagesDB::readDataV3V4()
 
     const Settings &settings = *ThreadGlobals::getSettings();
     std::shared_ptr<ThreadData> dummyThreadData;
-    std::shared_ptr<Client> dummyClient(new Client(0, dummyThreadData, nullptr, false, false, nullptr, settings, false));
-    dummyClient->setClientProperties(ProtocolVersion::Mqtt5, "Dummyforloadingretained", "nobody", true, 60);
+    std::shared_ptr<Client> dummyClient(std::make_shared<Client>(ClientType::Normal, 0, dummyThreadData, FmqSsl(), ConnectionProtocol::Mqtt, false, nullptr, settings, false));
+    dummyClient->setClientProperties(ProtocolVersion::Mqtt5, "Dummyforloadingretained", {}, "nobody", true, 60);
 
-    while (!feof(f))
+    bool eofFound = false;
+
+    const uint32_t numberOfMessages = std::min<uint32_t>(to_read_count, max);
+
+    for(uint32_t i = 0; i < numberOfMessages; i++)
     {
-        bool eofFound = false;
+        assert(to_read_count > 0);
+        to_read_count--;
 
-        int64_t persistence_state_age = 0;
-
+        const uint16_t fixed_header_length = readUint16(eofFound);
+        uint32_t originalPubAge = 0;
         if (readVersion >= ReadVersion::v4)
         {
-            const int64_t fileSavedAt = readInt64(eofFound);
-            if (eofFound)
-                continue;
-
-            const int64_t now_epoch = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-            persistence_state_age = fileSavedAt > now_epoch ? 0 : now_epoch - fileSavedAt;
+            originalPubAge = readUint32(eofFound);
         }
+        const uint32_t newPubAge = persistence_state_age + originalPubAge;
+        const uint32_t packlen = readUint32(eofFound);
 
-        const uint32_t numberOfMessages = readUint32(eofFound);
+        const std::string client_id = readString(eofFound);
+        const std::string username = readString(eofFound);
 
         if (eofFound)
-            continue;
+            throw std::runtime_error("Error reading retained messages: unexpected end of file");
 
-        fseek(f, RESERVED_SPACE_RETAINED_DB_V2, SEEK_CUR);
+        cirbuf.reset();
+        cirbuf.ensureFreeSpace(packlen + 32);
 
-        for(uint32_t i = 0; i < numberOfMessages; i++)
-        {
-            const uint16_t fixed_header_length = readUint16(eofFound);
-            uint32_t originalPubAge = 0;
-            if (readVersion >= ReadVersion::v4)
-            {
-                originalPubAge = readUint32(eofFound);
-            }
-            const uint32_t newPubAge = persistence_state_age + originalPubAge;
-            const uint32_t packlen = readUint32(eofFound);
+        readCheck(cirbuf.headPtr(), 1, packlen, f);
+        cirbuf.advanceHead(packlen);
+        MqttPacket pack(cirbuf.readToVector(packlen), fixed_header_length, dummyClient);
 
-            const std::string client_id = readString(eofFound);
-            const std::string username = readString(eofFound);
+        pack.parsePublishData(dummyClient);
+        Publish pub(pack.getPublishData());
 
-            if (eofFound)
-                continue;
+        pub.client_id = client_id;
+        pub.username = username;
 
-            cirbuf.reset();
-            cirbuf.ensureFreeSpace(packlen + 32);
+        if (pub.expireInfo)
+            pub.expireInfo.value().createdAt = timepointFromAge(newPubAge);
 
-            readCheck(cirbuf.headPtr(), 1, packlen, f);
-            cirbuf.advanceHead(packlen);
-            MqttPacket pack(cirbuf, packlen, fixed_header_length, dummyClient);
-
-            pack.parsePublishData();
-            Publish pub(pack.getPublishData());
-
-            pub.client_id = client_id;
-            pub.username = username;
-
-            // A createdAt only means something when there is expire info (internal boolean is true), so we fake it first.
-            pub.setExpireAfter(std::numeric_limits<uint32_t>::max());
-            pub.createdAt = timepointFromAge(newPubAge);
-
-            RetainedMessage msg(pub);
-            logger->logf(LOG_DEBUG, "Loading retained message for topic '%s' QoS %d, age %d seconds.", msg.publish.topic.c_str(), msg.publish.qos, msg.publish.getAge());
-            messages.push_back(std::move(msg));
-        }
+        RetainedMessage msg(pub);
+        logger->log(LOG_DEBUG)
+            << LOG_DEBUG << "Loading retained message for topic '" << msg.publish.topic << "' QoS " << static_cast<int>(msg.publish.qos)
+            << ", age " << msg.publish.getAge<std::chrono::seconds>().count() << " seconds.";
+        messages.push_back(std::move(msg));
     }
 
     return messages;

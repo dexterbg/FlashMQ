@@ -20,6 +20,9 @@ See LICENSE for license details.
 #include <optional>
 
 #include "forward_declarations.h"
+#include "nocopy.h"
+
+#define FMQ_CLIENT_GROUP_ID "fmq_client_group_id"
 
 enum class PacketType
 {
@@ -145,15 +148,35 @@ enum class ReasonCodes
     WildcardSubscriptionsNotSupported = 162
 };
 
+/**
+ * What is primarily important to know, is that in MQTT3 there is a defacto standard that the MSB in the
+ * protocol version byte signifies the client is a bridge. This helps in loop prevention. MQTT5 no longer
+ * does that, because it has 'subscription options' for that.
+ */
+enum class ClientType : uint8_t
+{
+    Normal,
+    Mqtt3DefactoBridge,
+    LocalBridge
+};
+
+enum class RetainHandling: uint8_t
+{
+    SendRetainedMessagesAtSubscribe = 0,
+    SendRetainedMessagesAtNewSubscribeOnly = 1,
+    DoNotSendRetainedMessages = 2
+};
+
 struct SubscriptionOptionsByte
 {
     const uint8_t b = 0;
 
     SubscriptionOptionsByte(uint8_t byte);
-    SubscriptionOptionsByte(uint8_t qos, bool noLocal, bool retainAsPublished);
+    SubscriptionOptionsByte(uint8_t qos, bool noLocal, bool retainAsPublished, RetainHandling retainHandling);
 
     bool getNoLocal() const;
     bool getRetainAsPublished() const;
+    RetainHandling getRetainHandling() const;
     uint8_t getQos() const;
 };
 
@@ -194,68 +217,63 @@ public:
     size_t getLengthWithoutFixedHeader() const;
 };
 
-/**
- * @brief The PublishBase class was incepted to have an easy default copy constuctor that doesn't copy all fields.
- */
-class PublishBase
+struct PublishExpireInfo
 {
-#ifdef TESTING
-    friend class MainTests;
-#endif
-
-    friend class SessionsAndSubscriptionsDB;
-    friend class RetainedMessagesDB;
-
-    bool hasExpireInfo = false;
-    std::chrono::time_point<std::chrono::steady_clock> createdAt;
+    std::chrono::time_point<std::chrono::steady_clock> createdAt = std::chrono::steady_clock::now();
     std::chrono::seconds expiresAfter;
 
+    std::chrono::time_point<std::chrono::steady_clock> expiresAt() const;
+    std::chrono::seconds getCurrentTimeToExpire() const;
+};
+
+class Publish
+{
 public:
     std::string client_id;
     std::string username;
     std::string topic;
     std::string payload;
+private:
+    NoCopy<std::vector<std::string>> subtopics;
+public:
+
     uint8_t qos = 0;
     bool retain = false; // Note: existing subscribers don't get publishes of retained messages with retain=1. [MQTT-3.3.1-9]
     uint16_t topicAlias = 0;
     bool skipTopic = false;
-    std::shared_ptr<Mqtt5PropertyBuilder> propertyBuilder; // Only contains data for sending, not receiving
+    bool payloadUtf8 = false;
+    std::optional<PublishExpireInfo> expireInfo;
+    std::optional<std::string> correlationData;
+    std::optional<std::string> responseTopic;
+    std::optional<std::string> contentType;
+    uint32_t subscriptionIdentifier = 0;
+#ifdef TESTING
+    uint32_t subscriptionIdentifierTesting = 0; // Clunky...
+#endif
+    std::shared_ptr<std::vector<std::pair<std::string, std::string>>> userProperties;
 
-    PublishBase() = default;
-    PublishBase(const std::string &topic, const std::string &payload, uint8_t qos);
-    size_t getLengthWithoutFixedHeader() const;
-    void setClientSpecificProperties();
-    void clearClientSpecificProperties();
-    void constructPropertyBuilder();
-    bool hasUserProperties() const;
+    Publish() = default;
+    Publish(const std::string &topic, const std::string &payload, uint8_t qos);
     bool hasExpired() const;
+
+    template<typename T>
+    T getAge() const
+    {
+        if (!expireInfo)
+            return T(0);
+
+        return std::chrono::duration_cast<T>(std::chrono::steady_clock::now() - this->expireInfo->createdAt);
+    }
+
     std::chrono::seconds getAge() const;
-    std::chrono::time_point<std::chrono::steady_clock> expiresAt() const;
-    std::vector<std::pair<std::string, std::string>> *getUserProperties();
+    std::vector<std::pair<std::string, std::string>> *getUserProperties() const;
+    void addUserProperty(const std::string &key, const std::string &val);
+    void addUserProperty(std::string &&key, std::string &&val);
+    std::optional<std::string> getFirstUserProperty(const std::string &key) const;
+    std::optional<Mqtt5PropertyBuilder> getPropertyBuilder() const;
 
     void setExpireAfter(uint32_t s);
-    void setExpireAfterToCeiling(uint32_t s);
-    bool getHasExpireInfo() const;
-    std::chrono::seconds getExpiresAfter() const;
-    std::chrono::time_point<std::chrono::steady_clock> getCreatedAt() const;
-};
-
-/**
- * @brief The Publish class derives from PublishBase to be able to have a partial copy constructor.
- *
- * Mostly when publishes are copied, you don't need the subtopics, so it'd be a waste of time to copy those too. So, the copy constructor uses
- * the copy constructor and assignment of PublishBase.
- */
-class Publish : public PublishBase
-{
-    std::vector<std::string> subtopics;
-
-public:
-    Publish() = default;
-    Publish(const Publish &other);
-    Publish(const std::string &topic, const std::string &payload, uint8_t qos);
-
-    Publish& operator=(const Publish &other);
+    void setExpireAfterToCeiling(std::chrono::seconds s);
 
     const std::vector<std::string> &getSubtopics();
     void resplitTopic();
@@ -271,6 +289,7 @@ public:
     WillPublish(const Publish &other);
     void setQueuedAt();
     uint32_t getQueuedAtAge() const;
+    std::optional<Mqtt5PropertyBuilder> getPropertyBuilder() const;
 };
 
 class PubResponse
@@ -313,16 +332,18 @@ struct Connect
     bool clean_start = true;
     bool bridgeProtocolBit = false;
     std::string clientid;
+    std::optional<std::string> fmq_client_group_id;
     std::optional<std::string> username;
     std::optional<std::string> password;
     uint16_t keepalive = 60;
+    uint32_t sessionExpiryInterval = 0;
+    uint16_t maxIncomingTopicAliasValue = 0;
     std::shared_ptr<WillPublish> will;
-    std::shared_ptr<Mqtt5PropertyBuilder> propertyBuilder;
+    std::optional<std::string> authenticationMethod;
+    std::optional<std::string> authenticationData;
 
     Connect(ProtocolVersion protocolVersion, const std::string &clientid);
-    size_t getLengthWithoutFixedHeader() const;
     std::string_view getMagicString() const;
-    void constructPropertyBuilder();
 };
 
 /**
@@ -338,10 +359,10 @@ struct Subscribe
     uint8_t qos;
     bool noLocal = false;
     bool retainAsPublished = false;
-    std::shared_ptr<Mqtt5PropertyBuilder> propertyBuilder;
+    uint32_t subscriptionIdentifier = 0;
+    RetainHandling retainHandling = RetainHandling::SendRetainedMessagesAtSubscribe;
 
     Subscribe(const ProtocolVersion protocolVersion, uint16_t packetId, const std::string &topic, uint8_t qos);
-    size_t getLengthWithoutFixedHeader() const;
 };
 
 /**

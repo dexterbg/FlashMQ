@@ -22,8 +22,12 @@ SubscriptionOptionsByte::SubscriptionOptionsByte(uint8_t byte) :
 
 }
 
-SubscriptionOptionsByte::SubscriptionOptionsByte(uint8_t qos, bool noLocal, bool retainAsPublished) :
-    b(qos | (static_cast<uint8_t>(noLocal) << 2) | (static_cast<uint8_t>(retainAsPublished) << 3))
+SubscriptionOptionsByte::SubscriptionOptionsByte(uint8_t qos, bool noLocal, bool retainAsPublished, RetainHandling retainHandling) :
+    b(
+        qos |
+        (static_cast<uint8_t>(noLocal) << 2) |
+        (static_cast<uint8_t>(retainAsPublished) << 3) |
+        (static_cast<uint8_t>(retainHandling) << 4) )
 {
 
 }
@@ -38,6 +42,17 @@ bool SubscriptionOptionsByte::getRetainAsPublished() const
 {
     uint8_t bit = b & 0x08;
     return static_cast<bool>(bit);
+}
+
+RetainHandling SubscriptionOptionsByte::getRetainHandling() const
+{
+    uint8_t x = b & 0b00110000;
+    x = x >> 4;
+
+    if (x == 4)
+        throw ProtocolError("Retain Handling value of 4 is protocol error", ReasonCodes::ProtocolError);
+
+    return static_cast<RetainHandling>(x);
 }
 
 uint8_t SubscriptionOptionsByte::getQos() const
@@ -148,7 +163,7 @@ size_t SubAck::getLengthWithoutFixedHeader() const
     return result;
 }
 
-PublishBase::PublishBase(const std::string &topic, const std::string &payload, uint8_t qos) :
+Publish::Publish(const std::string &topic, const std::string &payload, uint8_t qos) :
     topic(topic),
     payload(payload),
     qos(qos)
@@ -156,164 +171,108 @@ PublishBase::PublishBase(const std::string &topic, const std::string &payload, u
 
 }
 
-/**
- * @brief PublishBase::getLengthWithoutFixedHeader gets the size for packet buffer allocation, but without the MQTT5 properties.
- * @return
- *
- * The protocol version is not part of the Publish object, because it's used to send publishes to MQTT3 and MQTT5 clients, so that
- * has to be added later. See the `MqttPacket::MqttPacket(const ProtocolVersion protocolVersion, Publish &_publish)`
- * constructor.
- */
-size_t PublishBase::getLengthWithoutFixedHeader() const
+bool Publish::hasExpired() const
 {
-    const int topicLength = this->skipTopic ? 0 : topic.length();
-    int result = topicLength + payload.length() + 2;
-
-    if (qos)
-        result += 2;
-
-    return result;
-}
-
-/**
- * @brief Publish::setClientSpecificProperties generates the properties byte array for one client. You're supposed to call it before any publish.
- *
- */
-void PublishBase::setClientSpecificProperties()
-{
-    if (!hasExpireInfo && this->topicAlias == 0)
-        return;
-
-    if (propertyBuilder)
-        propertyBuilder->clearClientSpecificBytes();
-    else
-        propertyBuilder = std::make_shared<Mqtt5PropertyBuilder>();
-
-    if (hasExpireInfo)
-    {
-        auto now = std::chrono::steady_clock::now();
-        std::chrono::seconds delay = std::chrono::duration_cast<std::chrono::seconds>(now - createdAt);
-        std::chrono::seconds newExpireAfter = std::max(this->expiresAfter - delay, std::chrono::seconds(0));
-
-        this->expiresAfter = newExpireAfter;
-        propertyBuilder->writeMessageExpiryInterval(newExpireAfter.count());
-    }
-
-    if (topicAlias > 0)
-        propertyBuilder->writeTopicAlias(this->topicAlias);
-}
-
-void PublishBase::clearClientSpecificProperties()
-{
-    if (propertyBuilder)
-        propertyBuilder->clearClientSpecificBytes();
-}
-
-void PublishBase::constructPropertyBuilder()
-{
-    if (this->propertyBuilder)
-        return;
-
-    this->propertyBuilder = std::make_shared<Mqtt5PropertyBuilder>();
-}
-
-bool PublishBase::hasUserProperties() const
-{
-    return this->propertyBuilder.operator bool() && this->propertyBuilder->getUserProperties().operator bool();
-}
-
-bool PublishBase::hasExpired() const
-{
-    if (!hasExpireInfo)
+    if (!expireInfo)
         return false;
 
-    return (getAge() > expiresAfter);
+    return (getAge<std::chrono::milliseconds>() > expireInfo->expiresAfter);
 }
 
-std::chrono::seconds PublishBase::getAge() const
+std::vector<std::pair<std::string, std::string>> *Publish::getUserProperties() const
 {
-    if (!hasExpireInfo)
-        return std::chrono::seconds(0);
-
-    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - this->createdAt);
+    return userProperties.get();
 }
 
-std::chrono::time_point<std::chrono::steady_clock> PublishBase::expiresAt() const
+void Publish::addUserProperty(const std::string &key, const std::string &val)
 {
-    auto result = this->createdAt + this->expiresAfter;
-    return result;
+    if (!userProperties)
+        userProperties = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
+
+    userProperties->emplace_back(key, val);
 }
 
-std::vector<std::pair<std::string, std::string>> *PublishBase::getUserProperties()
+void Publish::addUserProperty(std::string &&key, std::string &&val)
 {
-    if (this->propertyBuilder)
-        return this->propertyBuilder->getUserProperties().get();
+    if (!userProperties)
+        userProperties = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
 
-    return nullptr;
+    if (userProperties->size() > 50)
+        throw ProtocolError("Trying to set more than 50 user properties. Likely a bad actor.", ReasonCodes::ImplementationSpecificError);
+
+    userProperties->emplace_back(std::move(key), std::move(val));
 }
 
-void PublishBase::setExpireAfter(uint32_t s)
+std::optional<std::string> Publish::getFirstUserProperty(const std::string &key) const
 {
-    this->createdAt = std::chrono::steady_clock::now();
-    this->expiresAfter = std::chrono::seconds(s);
-    this->hasExpireInfo = true;
+    if (!userProperties)
+        return {};
+
+    auto pos = std::find_if(userProperties->begin(), userProperties->end(), [&key](const std::pair<std::string, std::string> &p) {
+        return (p.first == key);
+    });
+
+    if (pos == userProperties->end())
+        return {};
+
+    return pos->second;
 }
 
-void PublishBase::setExpireAfterToCeiling(uint32_t ceiling)
+std::optional<Mqtt5PropertyBuilder> Publish::getPropertyBuilder() const
 {
-    std::chrono::seconds ceiling_s(ceiling);
+    std::optional<Mqtt5PropertyBuilder> property_builder;
 
-    if (hasExpireInfo)
+    if (expireInfo)
+        non_optional(property_builder)->writeMessageExpiryInterval(expireInfo->expiresAfter.count());
+
+    if (correlationData)
+        non_optional(property_builder)->writeCorrelationData(*correlationData);
+
+    if (responseTopic)
+        non_optional(property_builder)->writeResponseTopic(*responseTopic);
+
+    if (contentType)
+        non_optional(property_builder)->writeContentType(*contentType);
+
+    if (payloadUtf8)
+        non_optional(property_builder)->writePayloadFormatIndicator(1);
+
+    if (topicAlias > 0)
+        non_optional(property_builder)->writeTopicAlias(topicAlias);
+
+    if (subscriptionIdentifier > 0)
+        non_optional(property_builder)->writeSubscriptionIdentifier(subscriptionIdentifier);
+
+    if (userProperties)
+        non_optional(property_builder)->writeUserProperties(*userProperties);
+
+    return property_builder;
+}
+
+void Publish::setExpireAfter(uint32_t s)
+{
+    this->expireInfo.emplace();
+    this->expireInfo->expiresAfter = std::chrono::seconds(s);
+}
+
+void Publish::setExpireAfterToCeiling(std::chrono::seconds ceiling)
+{
+    if (expireInfo)
     {
-        this->expiresAfter = std::min(this->expiresAfter, ceiling_s);
+        this->expireInfo->expiresAfter = std::min(this->expireInfo->expiresAfter, ceiling);
         return;
     }
 
-    this->createdAt = std::chrono::steady_clock::now();
-    this->expiresAfter = ceiling_s;
-    this->hasExpireInfo = true;
-}
-
-bool PublishBase::getHasExpireInfo() const
-{
-    return this->hasExpireInfo;
-}
-
-std::chrono::seconds PublishBase::getExpiresAfter() const
-{
-    assert(hasExpireInfo);
-    return this->expiresAfter;
-}
-
-std::chrono::time_point<std::chrono::steady_clock> PublishBase::getCreatedAt() const
-{
-    return this->createdAt;
-}
-
-Publish::Publish(const Publish &other) :
-    PublishBase(other)
-{
-
-}
-
-Publish::Publish(const std::string &topic, const std::string &payload, uint8_t qos) :
-    PublishBase(topic, payload, qos)
-{
-
-}
-
-Publish &Publish::operator=(const Publish &other)
-{
-    PublishBase::operator=(other);
-    return *this;
+    this->expireInfo.emplace();
+    this->expireInfo->expiresAfter = ceiling;
 }
 
 const std::vector<std::string> &Publish::getSubtopics()
 {
-    if (subtopics.empty())
+    if (!subtopics)
         subtopics = splitTopic(this->topic);
 
-    return subtopics;
+    return subtopics.value();
 }
 
 void Publish::resplitTopic()
@@ -347,6 +306,16 @@ uint32_t WillPublish::getQueuedAtAge() const
 
     const std::chrono::seconds age = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - this->queuedAt);
     return age.count();
+}
+
+std::optional<Mqtt5PropertyBuilder> WillPublish::getPropertyBuilder() const
+{
+    auto property_builder = Publish::getPropertyBuilder();
+
+    if (this->will_delay > 0)
+        non_optional(property_builder)->writeWillDelay(this->will_delay);
+
+    return property_builder;
 }
 
 PubResponse::PubResponse(const ProtocolVersion protVersion, const PacketType packet_type, ReasonCodes reason_code, uint16_t packet_id) :
@@ -451,54 +420,12 @@ Connect::Connect(ProtocolVersion protocolVersion, const std::string &clientid) :
 
 }
 
-size_t Connect::getLengthWithoutFixedHeader() const
-{
-    size_t result = clientid.length() + 2;
-
-    result += this->protocolVersion <= ProtocolVersion::Mqtt31 ? 6 : 4;
-    result += 6; // header stuff, lengths, keep-alive
-
-    if (this->protocolVersion >= ProtocolVersion::Mqtt5)
-    {
-        const size_t proplen = propertyBuilder ? propertyBuilder->getLength() : 1;
-        result += proplen;
-    }
-
-    if (will)
-    {
-        if (this->protocolVersion >= ProtocolVersion::Mqtt5)
-        {
-            const size_t proplen = will->propertyBuilder ? will->propertyBuilder->getLength() : 1;
-            result += proplen;
-        }
-
-        result += will->topic.length() + 2;
-        result += will->payload.length() + 2;
-    }
-
-    if (username.has_value())
-        result += username->size() + 2;
-
-    if (password.has_value())
-        result += password->size() + 2;
-
-    return result;
-}
-
 std::string_view Connect::getMagicString() const
 {
     if (protocolVersion <= ProtocolVersion::Mqtt31)
         return "MQIsdp";
     else
         return "MQTT";
-}
-
-void Connect::constructPropertyBuilder()
-{
-    if (this->propertyBuilder)
-        return;
-
-    this->propertyBuilder = std::make_shared<Mqtt5PropertyBuilder>();
 }
 
 Subscribe::Subscribe(const ProtocolVersion protocolVersion, uint16_t packetId, const std::string &topic, uint8_t qos) :
@@ -508,21 +435,6 @@ Subscribe::Subscribe(const ProtocolVersion protocolVersion, uint16_t packetId, c
     qos(qos)
 {
 
-}
-
-size_t Subscribe::getLengthWithoutFixedHeader() const
-{
-    size_t result = topic.size() + 2;
-    result += 2; // packet id
-    result += 1; // requested QoS
-
-    if (this->protocolVersion >= ProtocolVersion::Mqtt5)
-    {
-        const size_t proplen = propertyBuilder ? propertyBuilder->getLength() : 1;
-        result += proplen;
-    }
-
-    return result;
 }
 
 Unsubscribe::Unsubscribe(const ProtocolVersion protocolVersion, uint16_t packetId, const std::string &topic) :
@@ -545,4 +457,18 @@ size_t Unsubscribe::getLengthWithoutFixedHeader() const
     }
 
     return result;
+}
+
+std::chrono::time_point<std::chrono::steady_clock> PublishExpireInfo::expiresAt() const
+{
+    auto result = this->createdAt + this->expiresAfter;
+    return result;
+}
+
+std::chrono::seconds PublishExpireInfo::getCurrentTimeToExpire() const
+{
+    const auto now = std::chrono::steady_clock::now();
+    std::chrono::seconds delay = std::chrono::duration_cast<std::chrono::seconds>(now - createdAt);
+    std::chrono::seconds newExpireAfter = std::max(expiresAfter - delay, std::chrono::seconds(0));
+    return newExpireAfter;
 }

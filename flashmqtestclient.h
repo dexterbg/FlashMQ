@@ -17,6 +17,8 @@ See LICENSE for license details.
 #include "pluginloader.h"
 #include "settings.h"
 #include "threaddata.h"
+#include "checkedweakptr.h"
+#include "mutexowned.h"
 
 class SubAckIsError : public std::runtime_error
 {
@@ -29,15 +31,19 @@ public:
  */
 class FlashMQTestClient
 {
-    PluginLoader pluginLoader;
+    struct ReceivedObjects
+    {
+        std::vector<MqttPacket> receivedPackets;
+        std::vector<MqttPacket> receivedPublishes;
+
+        void clear();
+    };
+
+    std::shared_ptr<PluginLoader> pluginLoader = std::make_shared<PluginLoader>();
     Settings settings;
-    std::shared_ptr<ThreadData> testServerWorkerThreadData;
-    std::shared_ptr<Client> client;
+    ThreadDataOwner testServerWorkerThreadData;
+    CheckedWeakPtr<Client> client_weak;
     std::shared_ptr<WillPublish> will;
-
-    std::shared_ptr<ThreadData> dummyThreadData;
-
-    std::mutex receivedListMutex;
 
     static int clientCount;
 
@@ -45,17 +51,18 @@ class FlashMQTestClient
 
 
 public:
-    std::vector<MqttPacket> receivedPackets;
-    std::vector<MqttPacket> receivedPublishes;
+    MutexOwned<ReceivedObjects> receivedObjects;
 
     FlashMQTestClient();
     ~FlashMQTestClient();
 
     void start();
-    void connectClient(ProtocolVersion protocolVersion, int port=21883);
-    void connectClient(ProtocolVersion protocolVersion, bool clean_start, uint32_t session_expiry_interval, int port=21883);
-    void connectClient(ProtocolVersion protocolVersion, bool clean_start, uint32_t session_expiry_interval, std::function<void(Connect&)> manipulateConnect, int port=21883);
-    void subscribe(const std::string topic, uint8_t qos, bool noLocal=false, bool retainAsPublished=false);
+    void connectClient(ProtocolVersion protocolVersion, int port=21883, bool _waitForConnack=true);
+    void connectClient(ProtocolVersion protocolVersion, bool clean_start, uint32_t session_expiry_interval, int port=21883, bool _waitForConnack=true);
+    void connectClient(ProtocolVersion protocolVersion, bool clean_start, uint32_t session_expiry_interval, std::function<void(Connect&)> manipulateConnect,
+                       int port=21883, bool _waitForConnack=true);
+    void subscribe(const std::string topic, uint8_t qos, bool noLocal=false, bool retainAsPublished=false, uint32_t subscriptionIdentifier=0,
+                   RetainHandling retainHandling=RetainHandling::SendRetainedMessagesAtSubscribe);
     void unsubscribe(const std::string &topic);
     void publish(const std::string &topic, const std::string &payload, uint8_t qos);
     void publish(Publish &pub);
@@ -70,7 +77,10 @@ public:
     void waitForMessageCount(const size_t count, int timeout = 1);
     void waitForPacketCount(const size_t count, int timeout = 1);
 
-    std::shared_ptr<Client> &getClient();
+    std::shared_ptr<Client> getClient();
+    std::string getClientId();
+    ProtocolVersion getProtocolVersion();
+    bool clientExpired() const;
 };
 
 #endif // FLASHMQTESTCLIENT_H

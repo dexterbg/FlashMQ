@@ -21,12 +21,22 @@ See LICENSE for license details.
 #include "plugin.h"
 #include "exceptions.h"
 #include "threaddata.h"
+#include "globals.h"
 #include <deque>
 
-ReceivingSubscriber::ReceivingSubscriber(const std::shared_ptr<Session> &ses, uint8_t qos, bool retainAsPublished) :
-    session(ses),
+DeferredGetSubscription::DeferredGetSubscription(const std::shared_ptr<SubscriptionNode> &node, const std::string &composedTopic, const bool root) :
+    node(node),
+    composedTopic(composedTopic),
+    root(root)
+{
+
+}
+
+ReceivingSubscriber::ReceivingSubscriber(const std::weak_ptr<Session> &ses, uint8_t qos, bool retainAsPublished, const uint32_t subscriptionIdentifier) :
+    session(ses.lock()),
     qos(qos),
-    retainAsPublished(retainAsPublished)
+    retainAsPublished(retainAsPublished),
+    subscriptionIdentifier(subscriptionIdentifier)
 {
 
 }
@@ -46,29 +56,42 @@ std::unordered_map<std::string, SharedSubscribers> &SubscriptionNode::getSharedS
     return sharedSubscribers;
 }
 
-void SubscriptionNode::addSubscriber(const std::shared_ptr<Session> &subscriber, uint8_t qos, bool noLocal, bool retainAsPublished, const std::string &shareName)
+AddSubscriptionType SubscriptionNode::addSubscriber(
+    const std::shared_ptr<Session> &subscriber, uint8_t qos, bool noLocal, bool retainAsPublished,
+    const std::string &shareName, const uint32_t subscriptionIdentifier)
 {
     if (!subscriber)
-        return;
+        return AddSubscriptionType::Invalid;
 
     Subscription sub;
     sub.session = subscriber;
     sub.qos = qos;
     sub.noLocal = noLocal;
     sub.retainAsPublished = retainAsPublished;
+    sub.subscriptionIdentifier = subscriptionIdentifier;
 
     const std::string &client_id = subscriber->getClientId();
+    AddSubscriptionType result = AddSubscriptionType::Invalid;
+
+    std::unique_lock locker(lock);
+
+    lastUpdate = std::chrono::steady_clock::now();
 
     if (shareName.empty())
     {
-        subscribers[client_id] = sub;
+        Subscription &s = subscribers[client_id];
+        result = s.session.expired() ? AddSubscriptionType::NewSubscription : AddSubscriptionType::ExistingSubscription;
+        s = sub;
     }
     else
     {
-        SharedSubscribers &subscribers = sharedSubscribers[shareName];
-        subscribers.setName(shareName); // c++14 doesn't have try-emplace yet, in which case this separate step wouldn't be needed.
-        subscribers[client_id] = sub;
+        SharedSubscribers &subscribers = sharedSubscribers.try_emplace(shareName, shareName, subscriber->getFmqClientGroupId()).first->second;
+        Subscription &s = subscribers[client_id];
+        result = s.session.expired() ? AddSubscriptionType::NewSubscription : AddSubscriptionType::ExistingSubscription;
+        s = sub;
     }
+
+    return result;
 }
 
 void SubscriptionNode::removeSubscriber(const std::shared_ptr<Session> &subscriber, const std::string &shareName)
@@ -78,6 +101,10 @@ void SubscriptionNode::removeSubscriber(const std::shared_ptr<Session> &subscrib
     sub.qos = 0;
 
     const std::string &clientId = subscriber->getClientId();
+
+    std::unique_lock locker(lock);
+
+    lastUpdate = std::chrono::steady_clock::now();
 
     if (shareName.empty())
     {
@@ -99,24 +126,7 @@ void SubscriptionNode::removeSubscriber(const std::shared_ptr<Session> &subscrib
     }
 }
 
-/**
- * @brief SubscriptionNode::getChildren gets children or null pointer. Const, so doesn't default-create node for
- *        non-existing children.
- * @param subtopic
- * @return
- */
-SubscriptionNode *SubscriptionNode::getChildren(const std::string &subtopic) const
-{
-    auto it = children.find(subtopic);
-    if (it != children.end())
-        return it->second.get();
-    return nullptr;
-}
-
-
 SubscriptionStore::SubscriptionStore() :
-    root(),
-    rootDollar(),
     sessionsByIdConst(sessionsById)
 {
 
@@ -127,143 +137,164 @@ SubscriptionStore::SubscriptionStore() :
  * @param topic
  * @param subtopics
  * @return
- *
- * caller is responsible for locking.
  */
-SubscriptionNode *SubscriptionStore::getDeepestNode(const std::vector<std::string> &subtopics)
+std::shared_ptr<SubscriptionNode> SubscriptionStore::getDeepestNode(const std::vector<std::string> &subtopics, bool abort_on_dead_end)
 {
-    SubscriptionNode *deepestNode = &root;
+    const std::shared_ptr<SubscriptionNode> *start = &root;
     if (!subtopics.empty())
     {
         const std::string &first = subtopics.front();
         if (first.length() > 0 && first[0] == '$')
-            deepestNode = &rootDollar;
+            start = &rootDollar;
     }
 
-    for(const std::string &subtopic : subtopics)
+    std::shared_ptr<SubscriptionNode> result;
+    bool retry_mode = false;
+
+    for(int i = 0; i < 2; i++)
     {
-        std::shared_ptr<SubscriptionNode> *selectedChildren = nullptr;
+        assert(i < 1 || retry_mode);
 
-        if (subtopic == "#")
-            selectedChildren = &deepestNode->childrenPound;
-        else if (subtopic == "+")
-            selectedChildren = &deepestNode->childrenPlus;
-        else
-            selectedChildren = &deepestNode->children[subtopic];
+        std::shared_lock rlock(subscriptions_lock, std::defer_lock);
+        std::unique_lock wlock(subscriptions_lock, std::defer_lock);
 
-        std::shared_ptr<SubscriptionNode> &node = *selectedChildren;
-
-        if (!node)
+        if (retry_mode)
         {
-            node = std::make_shared<SubscriptionNode>();
+            assert(!abort_on_dead_end);
+            wlock.lock();
         }
-        deepestNode = node.get();
+        else
+            rlock.lock();
+
+        auto subtopic_pos = subtopics.begin();
+        const std::shared_ptr<SubscriptionNode> *deepestNode = start;
+
+        while(subtopic_pos != subtopics.end())
+        {
+            const std::string &subtopic = *subtopic_pos;
+            std::shared_ptr<SubscriptionNode> *selectedChildren = nullptr;
+
+            if (subtopic == "#")
+                selectedChildren = &(*deepestNode)->childrenPound;
+            else if (subtopic == "+")
+                selectedChildren = &(*deepestNode)->childrenPlus;
+            else
+            {
+                auto &children = (*deepestNode)->children;
+
+                if (retry_mode)
+                {
+                    assert(wlock.owns_lock());
+                    selectedChildren = &children[subtopic];
+                }
+                else // read-only path
+                {
+                    assert(rlock.owns_lock());
+                    auto child_pos = children.find(subtopic);
+
+                    if (child_pos == children.end())
+                    {
+                        if (abort_on_dead_end)
+                            return result;
+
+                        retry_mode = true;
+                        break;
+                    }
+                    else
+                    {
+                        selectedChildren = &child_pos->second;
+                    }
+                }
+            }
+
+            std::shared_ptr<SubscriptionNode> &node = *selectedChildren;
+
+            if (!node)
+            {
+                if (!retry_mode)
+                {
+                    assert(rlock.owns_lock());
+
+                    if (abort_on_dead_end)
+                        return result;
+
+                    retry_mode = true;
+                    break;
+                }
+
+                assert(retry_mode);
+                assert(wlock.owns_lock());
+                node = std::make_shared<SubscriptionNode>();
+
+                /*
+                 * This is not technically correct, because we haven't made a subscription yet, but it:
+                 *
+                 * 1) Only happens when we're about to make a subscription, and not when we remove one.
+                 * 2) Allows continuous subscription and unsubcription on a node without needing to update this atomic counter.
+                 */
+                subscriptionCount++;
+            }
+
+            deepestNode = &node;
+            subtopic_pos++;
+        }
+
+        assert(deepestNode);
+        assert(*deepestNode);
+
+        if (retry_mode && subtopic_pos != subtopics.end())
+            continue;
+
+        result = *deepestNode;
+        assert(result);
+        return result;
     }
 
-    assert(deepestNode);
-    return deepestNode;
+    return result;
 }
 
-void SubscriptionStore::addSubscription(std::shared_ptr<Client> &client, const std::vector<std::string> &subtopics, uint8_t qos, bool noLocal, bool retainAsPublished)
+AddSubscriptionType SubscriptionStore::addSubscription(
+    const std::shared_ptr<Session> &session, const std::vector<std::string> &subtopics, uint8_t qos, bool noLocal, bool retainAsPublished,
+    const std::string &shareName, const uint32_t subscriptionIdentifier)
 {
-    const static std::string empty;
-    addSubscription(client, subtopics, qos, noLocal, retainAsPublished, empty, AuthResult::success);
-}
+    if (!session) return AddSubscriptionType::Invalid;
 
-void SubscriptionStore::addSubscription(std::shared_ptr<Client> &client, const std::vector<std::string> &subtopics, uint8_t qos, bool noLocal, bool retainAsPublished,
-                                        const std::string &shareName, AuthResult authResult)
-{
-    RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-    lock_guard.wrlock();
-
-    SubscriptionNode *deepestNode = getDeepestNode(subtopics);
+    const std::shared_ptr<SubscriptionNode> deepestNode = getDeepestNode(subtopics);
 
     if (!deepestNode)
-        return;
+        return AddSubscriptionType::Invalid;
 
-    auto session_it = sessionsByIdConst.find(client->getClientId());
-    if (session_it == sessionsByIdConst.end())
-        return;
-
-    const std::shared_ptr<Session> ses = session_it->second;
-
-    if (!ses)
-        return;
-
-    deepestNode->addSubscriber(ses, qos, noLocal, retainAsPublished, shareName);
-    subscriptionCount++;
-    lock_guard.unlock();
-
-    if (authResult == AuthResult::success && shareName.empty())
-        giveClientRetainedMessages(ses, subtopics, qos);
-
+    return deepestNode->addSubscriber(session, qos, noLocal, retainAsPublished, shareName, subscriptionIdentifier);
 }
 
-void SubscriptionStore::removeSubscription(std::shared_ptr<Client> &client, const std::string &topic)
+void SubscriptionStore::removeSubscription(
+    const std::shared_ptr<Session> &session, const std::vector<std::string> &subtopics, const std::string &shareName)
 {
-    std::vector<std::string> subtopics = splitTopic(topic);
+    if (!session)
+        return;
 
-    std::string shareName;
-    parseSubscriptionShare(subtopics, shareName);
+    std::shared_ptr<SubscriptionNode> node = getDeepestNode(subtopics, true);
 
-    SubscriptionNode *deepestNode = &root;
-    if (!subtopics.empty())
-    {
-        const std::string &first = subtopics.front();
-        if (first.length() > 0 && first[0] == '$')
-            deepestNode = &rootDollar;
-    }
+    if (!node)
+        return;
 
-    RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-    lock_guard.wrlock();
-
-    // This code looks like that for addSubscription(), but it's specifically different in that we don't want to default-create non-existing
-    // nodes. We need to abort when that happens.
-    for(const std::string &subtopic : subtopics)
-    {
-        SubscriptionNode *selectedChildren = nullptr;
-
-        if (subtopic == "#")
-            selectedChildren = deepestNode->childrenPound.get();
-        else if (subtopic == "+")
-            selectedChildren = deepestNode->childrenPlus.get();
-        else
-            selectedChildren = deepestNode->getChildren(subtopic);
-
-        if (!selectedChildren)
-        {
-            return;
-        }
-        deepestNode = selectedChildren;
-    }
-
-    assert(deepestNode);
-
-    if (deepestNode)
-    {
-        auto session_it = sessionsByIdConst.find(client->getClientId());
-        if (session_it != sessionsByIdConst.end())
-        {
-            const std::shared_ptr<Session> &ses = session_it->second;
-            deepestNode->removeSubscriber(ses, shareName);
-            subscriptionCount--;
-        }
-    }
-
-    lock_guard.unlock();
-
-
+    node->removeSubscriber(session, shareName);
 }
 
 std::shared_ptr<Session> SubscriptionStore::getBridgeSession(std::shared_ptr<Client> &client)
 {
-    RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-    lock_guard.wrlock();
+    const std::string &client_id = client->getClientId();
 
-    std::shared_ptr<Session> session = std::make_shared<Session>();
+    std::unique_lock locker(sessions_lock);
+
+    std::shared_ptr<Session> &session = sessionsById[client_id];
+
+    if (!session || session->getDestroyOnDisconnect() || client->getCleanStart())
+        session = std::make_shared<Session>(client_id, client->getUsername(), client->getFmqClientGroupId());
+
     session->assignActiveConnection(client);
     client->assignSession(session);
-    sessionsById[client->getClientId()] = session;
+    session->setClientType(ClientType::LocalBridge);
     return session;
 }
 
@@ -292,18 +323,16 @@ void SubscriptionStore::registerClientAndKickExistingOne(std::shared_ptr<Client>
 // Removes an existing client when it already exists [MQTT-3.1.4-2].
 void SubscriptionStore::registerClientAndKickExistingOne(std::shared_ptr<Client> &client, bool clean_start, uint16_t clientReceiveMax, uint32_t sessionExpiryInterval)
 {
-    ThreadGlobals::getThreadData()->queueClientNextKeepAliveCheckLocked(client, true);
+    ThreadGlobals::getThreadData()->queueClientNextKeepAliveCheck(client, true);
 
     // These destructors need to be called outside the sessions lock, so placing here.
     std::shared_ptr<Session> session;
-    std::shared_ptr<Client> clientOfOtherSession;
 
     if (client->getClientId().empty())
         throw ProtocolError("Trying to store client without an ID.", ReasonCodes::ProtocolError);
 
     {
-        RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-        lock_guard.wrlock();
+        std::unique_lock ses_locker(sessions_lock);
 
         auto session_it = sessionsById.find(client->getClientId());
         if (session_it != sessionsById.end())
@@ -312,13 +341,19 @@ void SubscriptionStore::registerClientAndKickExistingOne(std::shared_ptr<Client>
 
             if (session)
             {
-                clientOfOtherSession = session->makeSharedClient();
+                if (session->getUsername() != client->getUsername())
+                    throw ProtocolError("Cannot take over session with different username", ReasonCodes::NotAuthorized);
+
+                if (session->getFmqClientGroupId() != client->getFmqClientGroupId())
+                    throw ProtocolError("Cannot take over session with different FMQ client group ID", ReasonCodes::NotAuthorized);
+
+                std::shared_ptr<Client> clientOfOtherSession = session->makeSharedClient();
 
                 if (clientOfOtherSession)
                 {
                     logger->logf(LOG_NOTICE, "Disconnecting existing client with id '%s'", clientOfOtherSession->getClientId().c_str());
-                    clientOfOtherSession->setDisconnectReason("Another client with this ID connected");
-                    clientOfOtherSession->serverInitiatedDisconnect(ReasonCodes::SessionTakenOver);
+                    std::shared_ptr<ThreadData> td = clientOfOtherSession->lockThreadData();
+                    td->serverInitiatedDisconnect(std::move(clientOfOtherSession), ReasonCodes::SessionTakenOver, "Another client with this ID connected");
                 }
 
             }
@@ -327,16 +362,13 @@ void SubscriptionStore::registerClientAndKickExistingOne(std::shared_ptr<Client>
         if (!session || session->getDestroyOnDisconnect() || clean_start)
         {
             // Don't use sdt::make_shared to avoid the weak pointers from retaining the size of session in the control block.
-            session = std::shared_ptr<Session>(new Session());
+            session = std::shared_ptr<Session>(new Session(client->getClientId(), client->getUsername(), client->getFmqClientGroupId()));
 
             sessionsById[client->getClientId()] = session;
         }
     }
 
-    session->assignActiveConnection(client);
-    client->assignSession(session);
-    session->setSessionProperties(clientReceiveMax, sessionExpiryInterval, clean_start, client->getProtocolVersion());
-    session->sendAllPendingQosData();
+    session->assignActiveConnection(session, client, clientReceiveMax, sessionExpiryInterval, clean_start);
 }
 
 /**
@@ -347,8 +379,7 @@ void SubscriptionStore::registerClientAndKickExistingOne(std::shared_ptr<Client>
  */
 std::shared_ptr<Session> SubscriptionStore::lockSession(const std::string &clientid)
 {
-    RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-    lock_guard.rdlock();
+    std::shared_lock ses_locker(sessions_lock);
 
     auto it = sessionsByIdConst.find(clientid);
     if (it != sessionsByIdConst.end())
@@ -356,6 +387,41 @@ std::shared_ptr<Session> SubscriptionStore::lockSession(const std::string &clien
         return it->second;
     }
     return std::shared_ptr<Session>();
+}
+
+void SubscriptionStore::sendWill(const std::shared_ptr<WillPublish> will, const std::shared_ptr<Session> session, const std::string &log)
+{
+    if (!will || !session)
+        return;
+
+    /*
+     * Avoid sending two immediate wills when a session is destroyed with the client disconnect.
+     * Session is null when you're destroying a client before a session is assigned, or
+     * when an old client has no session anymore after a client with the same ID connects.
+     */
+    session->clearWill();
+
+    const Settings *settings = ThreadGlobals::getSettings();
+
+    if (!settings->willsEnabled)
+        return;
+
+    logger->log(LOG_DEBUG) << log << " " << will->topic;
+
+    Authentication &auth = ThreadGlobals::getThreadData()->authentication;
+    const AuthResult authResult = auth.aclCheck(*will, will->payload, AclAccess::write);
+
+    if (authResult == AuthResult::success || authResult == AuthResult::success_without_setting_retained)
+    {
+        PublishCopyFactory factory(will.get());
+
+        // Not having a stored fmq_client_group_id to pass. Theoretically, it should not be needed,
+        // because a client cannot get its own will.
+        queuePacketAtSubscribers(factory, will->client_id, {});
+
+        if (will->retain && authResult == AuthResult::success)
+            setRetainedMessage(*will, will->getSubtopics());
+    }
 }
 
 /**
@@ -370,8 +436,6 @@ std::shared_ptr<Session> SubscriptionStore::lockSession(const std::string &clien
  */
 void SubscriptionStore::sendQueuedWillMessages()
 {
-    Authentication &auth = *ThreadGlobals::getAuth();
-
     const auto now = std::chrono::steady_clock::now();
     const std::chrono::seconds secondsSinceEpoch = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch());
     std::lock_guard<std::mutex> locker(this->pendingWillsMutex);
@@ -389,72 +453,45 @@ void SubscriptionStore::sendQueuedWillMessages()
         for(QueuedWill &will : willsOfSlot)
         {
             std::shared_ptr<WillPublish> p = will.getWill().lock();
+            std::shared_ptr<Session> s = will.getSession();
 
-            // If sessions get a new will, or the will is cleared from a new connecting client, this entry
-            // will be null and we can ignore it.
-            if (p)
-            {
-                std::shared_ptr<Session> s = will.getSession();
+            // If the session has been picked up again after the will was originally queued, we should not send it.
+            if (s && s->hasActiveClient())
+                continue;
 
-                // Check for stale wills, or sessions that have become active again.
-                if (s && !s->hasActiveClient())
-                {
-                    logger->logf(LOG_DEBUG, "Sending delayed will on topic '%s'.", p->topic.c_str() );
-                    if (auth.aclCheck(*p, p->payload) == AuthResult::success)
-                    {
-                        PublishCopyFactory factory(p.get());
-                        queuePacketAtSubscribers(factory, p->client_id);
-
-                        if (p->retain)
-                            setRetainedMessage(*p, p->getSubtopics());
-                    }
-
-                    s->clearWill();
-                }
-            }
+            sendWill(p, s, "Sending delayed will on topic: ");
         }
+
         it = pendingWillMessages.erase(it);
     }
 }
 
-/**
- * @brief SubscriptionStore::queueWillMessage queues the will message in a sorted map.
- * @param willMessage
- * @param forceNow
- *
- * The queued will is only valid for that time. Should a new will be placed in the map for a session, the original shared_ptr
- * will be cleared and the previously queued entry is void (but still there, so it needs to be checked).
- */
-void SubscriptionStore::queueWillMessage(const std::shared_ptr<WillPublish> &willMessage, const std::string &senderClientId, const std::shared_ptr<Session> &session, bool forceNow)
+void SubscriptionStore::queueOrSendWillMessage(
+    const std::shared_ptr<WillPublish> &willMessage, const std::shared_ptr<Session> &session, bool forceNow)
 {
     if (!willMessage)
         return;
 
-    Authentication &auth = *ThreadGlobals::getAuth();
-    Settings *settings = ThreadGlobals::getSettings();
+    const uint32_t delay = forceNow ? 0 : willMessage->will_delay;
 
-    const int delay = forceNow ? 0 : willMessage->will_delay;
-    logger->logf(LOG_DEBUG, "Queueing will on topic '%s', with delay %d seconds.", willMessage->topic.c_str(), delay );
+    if (delay > 0)
+        queueWillMessage(willMessage, session);
+    else
+        sendWill(willMessage, session, "Sending immediate will on topic: ");
+}
 
-    if (delay == 0)
-    {
-        if (settings->willsEnabled && auth.aclCheck(*willMessage, willMessage->payload) == AuthResult::success)
-        {
-            PublishCopyFactory factory(willMessage.get());
-            queuePacketAtSubscribers(factory, senderClientId);
-
-            if (willMessage->retain)
-                setRetainedMessage(*willMessage.get(), (*willMessage).getSubtopics());
-        }
-
-        // Avoid sending two immediate wills when a session is destroyed with the client disconnect.
-        // Session is null when you're destroying a client before a session is assigned, or
-        // when an old client has no session anymore after a client with the same ID connects.
-        if (session)
-            session->clearWill();
-
+/**
+ * @brief SubscriptionStore::queueWillMessage queues the will message in a sorted map.
+ *
+ * The queued will is only valid for that time. Should a new will be placed in the map for a session, the original shared_ptr
+ * will be cleared and the previously queued entry is void (but still there, so it needs to be checked).
+ */
+void SubscriptionStore::queueWillMessage(const std::shared_ptr<WillPublish> &willMessage, const std::shared_ptr<Session> &session)
+{
+    if (!willMessage)
         return;
-    }
+
+    logger->log(LOG_DEBUG) << "Queueing will on topic '" << willMessage->topic << "', with delay of " << willMessage->will_delay << " seconds.";
 
     willMessage->setQueuedAt();
 
@@ -466,56 +503,81 @@ void SubscriptionStore::queueWillMessage(const std::shared_ptr<WillPublish> &wil
     this->pendingWillMessages[secondsSinceEpoch].push_back(queuedWill);
 }
 
-void SubscriptionStore::publishNonRecursively(SubscriptionNode *this_node, std::forward_list<ReceivingSubscriber> &targetSessions, size_t distributionHash,
-                                              const std::string &senderClientId)
+void SubscriptionStore::publishNonRecursively(
+    SubscriptionNode *this_node, std::vector<ReceivingSubscriber> &targetSessions,
+    const std::string &senderClientId, const std::optional<std::string> &fmq_client_group_id) noexcept
 {
+    std::shared_lock locker(this_node->lock);
+
+    for (auto &pair : this_node->subscribers)
     {
-        const std::unordered_map<std::string, Subscription> &subscribers = this_node->getSubscribers();
+        const Subscription &sub = pair.second;
+        targetSessions.emplace_back(sub.session, sub.qos, sub.retainAsPublished, sub.subscriptionIdentifier);
 
-        for (auto &pair : subscribers)
+        /*
+         * Shared pointer expires when session has been cleaned by 'clean session' disconnect.
+         *
+         * By not using a tempory locked shared_ptr<Session> for checks, doing an optimistic insertion instead, we avoid
+         * unnecessary copies. The only extra overhead this causes is the list pop when we decice to remove it.
+         */
+        if (!targetSessions.back().session)
         {
-            const Subscription &sub = pair.second;
+            targetSessions.pop_back();
+            continue;
+        }
 
-            const std::shared_ptr<Session> session = sub.session.lock();
-            if (session) // Shared pointer expires when session has been cleaned by 'clean session' connect.
-            {
-                const std::string &receiverClientId = session->getClientId();
-
-                if (sub.noLocal && receiverClientId == senderClientId)
-                    continue;
-
-                targetSessions.emplace_front(session, sub.qos, sub.retainAsPublished);
-            }
+        if (sub.noLocal && targetSessions.back().session->getClientId() == senderClientId)
+        {
+            targetSessions.pop_back();
+            continue;
         }
     }
 
+    if (this_node->sharedSubscribers.empty())
+        return;
+
+    const Settings *settings = ThreadGlobals::getSettings();
+
+    for(auto &pair : this_node->sharedSubscribers)
     {
-        std::unordered_map<std::string, SharedSubscribers> &sharedSubscribers = this_node->getSharedSubscribers();
+        SharedSubscribers &subscribers = pair.second;
 
-        if (!sharedSubscribers.empty())
+        // See SharedSubscribers for details about the target override. In short: we need to ensure delivery order.
+        const SharedSubscriptionTargeting targetting = subscribers.overrideSharedSubscriptionTarget.value_or(settings->sharedSubscriptionTargeting);
+
+        const Subscription *sub = nullptr;
+
+        if (targetting == SharedSubscriptionTargeting::SenderHash)
         {
-            const Settings *settings = ThreadGlobals::getSettings();
+            const size_t hash = std::hash<std::string>()(senderClientId);
+            sub = subscribers.getNext(hash);
+        }
+        else if (targetting == SharedSubscriptionTargeting::RoundRobin)
+            sub = subscribers.getNext();
+        else if (targetting == SharedSubscriptionTargeting::First)
+            sub = subscribers.getFirst();
 
-            for(auto &pair : sharedSubscribers)
-            {
-                SharedSubscribers &subscribers = pair.second;
+        if (sub == nullptr)
+            continue;
 
-                const Subscription *sub = nullptr;
+        // Same comment about duplicate copies as above.
+        targetSessions.emplace_back(sub->session, sub->qos, sub->retainAsPublished, sub->subscriptionIdentifier);
+        if (!targetSessions.back().session)
+        {
+            targetSessions.pop_back();
+            continue;
+        }
 
-                if (settings->sharedSubscriptionTargeting == SharedSubscriptionTargeting::SenderHash)
-                    sub = subscribers.getNext(distributionHash);
-                else
-                    sub = subscribers.getNext();
-
-                if (sub == nullptr)
-                    continue;
-
-                const std::shared_ptr<Session> session = sub->session.lock();
-                if (session) // Shared pointer expires when session has been cleaned by 'clean session' connect.
-                {
-                    targetSessions.emplace_front(session, sub->qos, sub->retainAsPublished);
-                }
-            }
+        /*
+         * Normal shared subscriptions are not supposed to filter out the 'no local' subscriptions (MQTT-3.8.3-4),
+         * because it would create inconsistent behavior depending on which client gets it. So, we implement a
+         * custom feature.
+         */
+        const std::optional<std::string> &session_group_id = targetSessions.back().session->getFmqClientGroupId();
+        if (session_group_id && session_group_id == fmq_client_group_id)
+        {
+            targetSessions.pop_back();
+            continue;
         }
     }
 }
@@ -531,20 +593,21 @@ void SubscriptionStore::publishNonRecursively(SubscriptionNode *this_node, std::
  * As noted in the params section, this method was written so that it could be (somewhat) optimized for tail recursion by the compiler. If you refactor this,
  * look at objdump --disassemble --demangle to see how many calls (not jumps) to itself are made and compare.
  */
-void SubscriptionStore::publishRecursively(std::vector<std::string>::const_iterator cur_subtopic_it, std::vector<std::string>::const_iterator end,
-                                           SubscriptionNode *this_node, std::forward_list<ReceivingSubscriber> &targetSessions, size_t distributionHash,
-                                           const std::string &senderClientId)
+void SubscriptionStore::publishRecursively(
+    std::vector<std::string>::const_iterator cur_subtopic_it, std::vector<std::string>::const_iterator end,
+    SubscriptionNode *this_node, std::vector<ReceivingSubscriber> &targetSessions,
+    const std::string &senderClientId, const std::optional<std::string> &fmq_client_group_id) noexcept
 {
     if (cur_subtopic_it == end) // This is the end of the topic path, so look for subscribers here.
     {
         if (this_node)
         {
-            publishNonRecursively(this_node, targetSessions, distributionHash, senderClientId);
+            publishNonRecursively(this_node, targetSessions, senderClientId, fmq_client_group_id);
 
             // Subscribing to 'one/two/three/#' also gives you 'one/two/three'.
             if (this_node->childrenPound)
             {
-                publishNonRecursively(this_node->childrenPound.get(), targetSessions, distributionHash, senderClientId);
+                publishNonRecursively(this_node->childrenPound.get(), targetSessions, senderClientId, fmq_client_group_id);
             }
         }
         return;
@@ -563,53 +626,53 @@ void SubscriptionStore::publishRecursively(std::vector<std::string>::const_itera
 
     if (this_node->childrenPound)
     {
-        publishNonRecursively(this_node->childrenPound.get(), targetSessions, distributionHash, senderClientId);
+        publishNonRecursively(this_node->childrenPound.get(), targetSessions, senderClientId, fmq_client_group_id);
     }
 
     const auto &sub_node = this_node->children.find(cur_subtop);
 
     if (this_node->childrenPlus)
     {
-        publishRecursively(next_subtopic, end, this_node->childrenPlus.get(), targetSessions, distributionHash, senderClientId);
+        publishRecursively(next_subtopic, end, this_node->childrenPlus.get(), targetSessions, senderClientId, fmq_client_group_id);
     }
 
     if (sub_node != this_node->children.end())
     {
-        publishRecursively(next_subtopic, end, sub_node->second.get(), targetSessions, distributionHash, senderClientId);
+        publishRecursively(next_subtopic, end, sub_node->second.get(), targetSessions, senderClientId, fmq_client_group_id);
     }
 }
 
-void SubscriptionStore::queuePacketAtSubscribers(PublishCopyFactory &copyFactory, const std::string &senderClientId, bool dollar)
+void SubscriptionStore::queuePacketAtSubscribers(
+    PublishCopyFactory &copyFactory, const std::string &senderClientId, const std::optional<std::string> &fmq_client_group_id, bool dollar)
 {
     /*
      * Sometimes people publish or set as will topics with dollar. Node-to-Node communication for bridges for instance.
      * We still accept them, but just decide to do nothing with them. Only the FlashMQ internals are allowed to publish
      * on dollar topics.
      */
-    if (!dollar)
+    if (!dollar && copyFactory.getTopic()[0] == '$') // String is always 0-terminated, so we can access first element.
     {
-        const std::string &topic = copyFactory.getTopic();
-
-        if (!topic.empty() && topic[0] == '$')
-        {
-            return;
-        }
+        return;
     }
 
-    SubscriptionNode *startNode = dollar ? &rootDollar : &root;
+    SubscriptionNode *startNode = dollar ? rootDollar.get() : root.get();
 
-    std::forward_list<ReceivingSubscriber> subscriberSessions;
+    const size_t reserve = this->subscriber_reserve.load(std::memory_order_relaxed);
+    std::vector<ReceivingSubscriber> subscriberSessions;
+    subscriberSessions.reserve(reserve);
 
     {
         const std::vector<std::string> &subtopics = copyFactory.getSubtopics();
-        RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-        lock_guard.rdlock();
-        publishRecursively(subtopics.begin(), subtopics.end(), startNode, subscriberSessions, copyFactory.getSharedSubscriptionHashKey(), senderClientId);
+        std::shared_lock locker(subscriptions_lock);
+        publishRecursively(subtopics.begin(), subtopics.end(), startNode, subscriberSessions, senderClientId, fmq_client_group_id);
     }
+
+    if (subscriberSessions.size() > reserve && subscriberSessions.size() <= 1048576)
+        this->subscriber_reserve.store(reserve, std::memory_order_relaxed);
 
     for(const ReceivingSubscriber &x : subscriberSessions)
     {
-        x.session->writePacket(copyFactory, x.qos, x.retainAsPublished);
+        x.session->writePacket(copyFactory, x.qos, x.retainAsPublished, x.subscriptionIdentifier);
     }
 }
 
@@ -618,6 +681,7 @@ void SubscriptionStore::giveClientRetainedMessagesRecursively(std::vector<std::s
                                                               const std::shared_ptr<RetainedMessageNode> &this_node,
                                                               bool poundMode,
                                                               const std::shared_ptr<Session> &session, const uint8_t max_qos,
+                                                              const uint32_t subscription_identifier,
                                                               const std::chrono::time_point<std::chrono::steady_clock> &limit,
                                                               std::deque<DeferredRetainedMessageNodeDelivery> &deferred,
                                                               int &drop_count, int &processed_nodes_count)
@@ -627,7 +691,7 @@ void SubscriptionStore::giveClientRetainedMessagesRecursively(std::vector<std::s
 
     if (cur_subtopic_it == end)
     {
-        Authentication &auth = *ThreadGlobals::getAuth();
+        Authentication &auth = ThreadGlobals::getThreadData()->authentication;
 
         std::lock_guard<std::mutex> locker(this_node->messageSetMutex);
 
@@ -641,7 +705,7 @@ void SubscriptionStore::giveClientRetainedMessagesRecursively(std::vector<std::s
                 if (auth.aclCheck(publish, publish.payload) == AuthResult::success)
                 {
                     PublishCopyFactory copyFactory(&publish);
-                    const PacketDropReason drop_reason = session->writePacket(copyFactory, max_qos, true);
+                    const PacketDropReason drop_reason = session->writePacket(copyFactory, max_qos, true, subscription_identifier);
 
                     if (drop_reason == PacketDropReason::BufferFull || drop_reason == PacketDropReason::QoSTODOSomethingSomething)
                     {
@@ -683,7 +747,8 @@ void SubscriptionStore::giveClientRetainedMessagesRecursively(std::vector<std::s
                 else
                 {
                     std::shared_ptr<RetainedMessageNode> &child = pair.second;
-                    giveClientRetainedMessagesRecursively(cur_subtopic_it, end, child, poundMode, session, max_qos, limit, deferred, drop_count, ++processed_nodes_count);
+                    giveClientRetainedMessagesRecursively(
+                        cur_subtopic_it, end, child, poundMode, session, max_qos, subscription_identifier, limit, deferred, drop_count, ++processed_nodes_count);
                 }
             }
         }
@@ -697,7 +762,8 @@ void SubscriptionStore::giveClientRetainedMessagesRecursively(std::vector<std::s
     if (cur_subtop == "#")
     {
         // We start at this node, so that a subscription on 'one/two/three/#' gives you 'one/two/three' too.
-        giveClientRetainedMessagesRecursively(next_subtopic, end, this_node, true, session, max_qos, limit, deferred, drop_count, ++processed_nodes_count);
+        giveClientRetainedMessagesRecursively(
+            next_subtopic, end, this_node, true, session, max_qos, subscription_identifier, limit, deferred, drop_count, ++processed_nodes_count);
     }
     else if (cur_subtop == "+")
     {
@@ -717,7 +783,8 @@ void SubscriptionStore::giveClientRetainedMessagesRecursively(std::vector<std::s
             else
             {
                 std::shared_ptr<RetainedMessageNode> &child = pair.second;
-                giveClientRetainedMessagesRecursively(next_subtopic, end, child, false, session, max_qos, limit, deferred, drop_count, ++processed_nodes_count);
+                giveClientRetainedMessagesRecursively(
+                    next_subtopic, end, child, false, session, max_qos, subscription_identifier, limit, deferred, drop_count, ++processed_nodes_count);
             }
         }
     }
@@ -738,7 +805,8 @@ void SubscriptionStore::giveClientRetainedMessagesRecursively(std::vector<std::s
             }
             else
             {
-                giveClientRetainedMessagesRecursively(next_subtopic, end, children, false, session, max_qos, limit, deferred, drop_count, ++processed_nodes_count);
+                giveClientRetainedMessagesRecursively(
+                    next_subtopic, end, children, false, session, max_qos, subscription_identifier, limit, deferred, drop_count, ++processed_nodes_count);
             }
         }
     }
@@ -747,7 +815,8 @@ void SubscriptionStore::giveClientRetainedMessagesRecursively(std::vector<std::s
 void SubscriptionStore::giveClientRetainedMessagesInitiateDeferred(const std::weak_ptr<Session> ses,
                                                                    const std::shared_ptr<const std::vector<std::string>> subscribeSubtopicsCopy,
                                                                    std::shared_ptr<std::deque<DeferredRetainedMessageNodeDelivery>> deferred,
-                                                                   int &requeue_count, uint &total_node_count, uint8_t max_qos)
+                                                                   int &requeue_count, uint &total_node_count, uint8_t max_qos,
+                                                                   const uint32_t subscription_identifier)
 {
     std::shared_ptr<Session> session = ses.lock();
 
@@ -777,7 +846,7 @@ void SubscriptionStore::giveClientRetainedMessagesInitiateDeferred(const std::we
 
         RWLockGuard locker(&retainedMessagesRwlock);
         locker.rdlock();
-        giveClientRetainedMessagesRecursively(d.cur, d.end, node, d.poundMode, session, max_qos, new_limit, *deferred, drop_count, processed_nodes);
+        giveClientRetainedMessagesRecursively(d.cur, d.end, node, d.poundMode, session, max_qos, subscription_identifier, new_limit, *deferred, drop_count, processed_nodes);
     }
 
     total_node_count += processed_nodes;
@@ -789,8 +858,9 @@ void SubscriptionStore::giveClientRetainedMessagesInitiateDeferred(const std::we
 
     if (!deferred->empty() && ++requeue_count < 100 && total_node_count < settings->retainedMessagesNodeLimit)
     {
-        ThreadData *t = ThreadGlobals::getThreadData();
-        auto again = std::bind(&SubscriptionStore::giveClientRetainedMessagesInitiateDeferred, this, ses, subscribeSubtopicsCopy, deferred, requeue_count, total_node_count, max_qos);
+        ThreadData *t = ThreadGlobals::getThreadData().get();
+        auto again = std::bind(&SubscriptionStore::giveClientRetainedMessagesInitiateDeferred, this,
+                               ses, subscribeSubtopicsCopy, deferred, requeue_count, total_node_count, max_qos, subscription_identifier);
 
         /*
          * Adding a delayed retry is kind of a cheap way to avoid detecting when there is buffer or QoS space in the event loop, but that comes
@@ -806,14 +876,14 @@ void SubscriptionStore::giveClientRetainedMessagesInitiateDeferred(const std::we
 }
 
 void SubscriptionStore::giveClientRetainedMessages(const std::shared_ptr<Session> &ses,
-                                                   const std::vector<std::string> &subscribeSubtopics, uint8_t max_qos)
+                                                   const std::vector<std::string> &subscribeSubtopics, uint8_t max_qos, const uint32_t subscriptionIdentifier)
 {
     if (!ses)
         return;
 
     const Settings *settings = ThreadGlobals::getSettings();
 
-    if (settings->retainedMessagesMode != RetainedMessagesMode::Enabled)
+    if (settings->retainedMessagesMode >= RetainedMessagesMode::EnabledWithoutRetaining)
         return;
 
     // The specs aren't clear whether retained messages should be dropped, or just have their retain flag stripped. I chose the former,
@@ -841,37 +911,72 @@ void SubscriptionStore::giveClientRetainedMessages(const std::shared_ptr<Session
 
     int requeue_count = 0;
     uint total_node_count = 0;
-    giveClientRetainedMessagesInitiateDeferred(ses, subscribeSubtopicsCopy, deferred, requeue_count, total_node_count, max_qos);
+    giveClientRetainedMessagesInitiateDeferred(ses, subscribeSubtopicsCopy, deferred, requeue_count, total_node_count, max_qos, subscriptionIdentifier);
 }
 
-void SubscriptionStore::setRetainedMessage(const Publish &publish, const std::vector<std::string> &subtopics)
+/**
+ * @brief SubscriptionStore::trySetRetainedMessages queues setting of retained messages if not able to set directly.
+ * @param publish
+ * @param subtopics
+ */
+void SubscriptionStore::trySetRetainedMessages(const Publish &publish, const std::vector<std::string> &subtopics)
+{
+    const Settings *settings = ThreadGlobals::getSettings();
+    const bool try_lock_fail = settings->setRetainedMessageDeferTimeout.count() != 0;
+
+    ThreadData *td = ThreadGlobals::getThreadData().get();
+
+    if (!td)
+        return;
+
+    td->retainedMessageSet.inc(1);
+
+    // Only do direct setting when there are none queued, to avoid out of order races, which would result in the wrong ultimate value.
+    if (td->queuedRetainedMessagesEmpty() && setRetainedMessage(publish, subtopics, try_lock_fail))
+        return;
+
+    const std::chrono::milliseconds spread(td->randomish() % settings->setRetainedMessageDeferTimeoutSpread.count());
+    std::chrono::time_point<std::chrono::steady_clock> limit = std::chrono::steady_clock::now() + settings->setRetainedMessageDeferTimeout + spread;
+    td->queueSettingRetainedMessage(publish, subtopics, limit);
+}
+
+bool SubscriptionStore::setRetainedMessage(const Publish &publish, const std::vector<std::string> &subtopics, bool try_lock_fail)
 {
     assert(!subtopics.empty());
 
     const Settings *settings = ThreadGlobals::getSettings();
 
-    if (settings->retainedMessagesMode != RetainedMessagesMode::Enabled)
-        return;
+    if (settings->retainedMessagesMode >= RetainedMessagesMode::EnabledWithoutRetaining)
+        return true;
 
-    RetainedMessageNode *deepestNode = retainedMessagesRoot.get();
+    const std::shared_ptr<RetainedMessageNode> *deepestNode = &retainedMessagesRoot;
     if (!subtopics.empty() && !subtopics[0].empty() > 0 && subtopics[0][0] == '$')
-        deepestNode = retainedMessagesRootDollar.get();
+        deepestNode = &retainedMessagesRootDollar;
 
     bool needsWriteLock = false;
     auto subtopic_pos = subtopics.begin();
+    std::shared_ptr<RetainedMessageNode> selected_node;
+    std::shared_ptr<RetainedMessageNode> retry_point;
 
     // First do a read-only search for the node.
     {
         RWLockGuard locker(&retainedMessagesRwlock);
-        locker.rdlock();
+        if (try_lock_fail)
+        {
+            if (!locker.tryrdlock())
+                return false;
+        }
+        else
+            locker.rdlock();
 
         while(subtopic_pos != subtopics.end())
         {
-            auto pos = deepestNode->children.find(*subtopic_pos);
+            auto pos = (*deepestNode)->children.find(*subtopic_pos);
 
-            if (pos == deepestNode->children.end())
+            if (pos == (*deepestNode)->children.end())
             {
                 needsWriteLock = true;
+                retry_point = *deepestNode;
                 break;
             }
 
@@ -880,9 +985,10 @@ void SubscriptionStore::setRetainedMessage(const Publish &publish, const std::ve
             if (!selectedChildren)
             {
                 needsWriteLock = true;
+                retry_point = *deepestNode;
                 break;
             }
-            deepestNode = selectedChildren.get();
+            deepestNode = &selectedChildren;
             subtopic_pos++;
         }
 
@@ -890,24 +996,32 @@ void SubscriptionStore::setRetainedMessage(const Publish &publish, const std::ve
 
         if (!needsWriteLock && deepestNode)
         {
-            deepestNode->addPayload(publish, retainedMessageCount);
+            selected_node = *deepestNode;
         }
     }
 
     if (needsWriteLock)
     {
         RWLockGuard locker(&retainedMessagesRwlock);
-        locker.wrlock();
+        if (try_lock_fail)
+        {
+            if (!locker.trywrlock())
+                return false;
+        }
+        else
+            locker.wrlock();
+
+        deepestNode = &retry_point;
 
         while(subtopic_pos != subtopics.end())
         {
-            std::shared_ptr<RetainedMessageNode> &selectedChildren = deepestNode->children[*subtopic_pos];
+            std::shared_ptr<RetainedMessageNode> &selectedChildren = (*deepestNode)->children[*subtopic_pos];
 
             if (!selectedChildren)
             {
                 selectedChildren = std::make_shared<RetainedMessageNode>();
             }
-            deepestNode = selectedChildren.get();
+            deepestNode = &selectedChildren;
             subtopic_pos++;
         }
 
@@ -915,13 +1029,23 @@ void SubscriptionStore::setRetainedMessage(const Publish &publish, const std::ve
 
         if (deepestNode)
         {
-            deepestNode->addPayload(publish, retainedMessageCount);
+            selected_node = *deepestNode;
         }
     }
+
+    if (selected_node)
+    {
+        const ssize_t diff = selected_node->addPayload(publish);
+
+        if (diff != 0)
+            this->retainedMessageCount.fetch_add(diff);
+    }
+
+    return true;
 }
 
 // Clean up the weak pointers to sessions and remove nodes that are empty.
-int SubscriptionNode::cleanSubscriptions(std::deque<std::weak_ptr<SubscriptionNode>> &defferedLeafs)
+int SubscriptionNode::cleanSubscriptions(std::deque<std::weak_ptr<SubscriptionNode>> &defferedLeafs, size_t &real_subscriber_count)
 {
     const size_t children_amount = children.size();
     const bool split = children_amount > 15;
@@ -943,7 +1067,7 @@ int SubscriptionNode::cleanSubscriptions(std::deque<std::weak_ptr<SubscriptionNo
             continue;
         }
 
-        int n = node->cleanSubscriptions(defferedLeafs);
+        int n = node->cleanSubscriptions(defferedLeafs, real_subscriber_count);
         subscribersLeftInChildren += n;
 
         if (n > 0)
@@ -962,7 +1086,7 @@ int SubscriptionNode::cleanSubscriptions(std::deque<std::weak_ptr<SubscriptionNo
 
         if (!node_)
             continue;
-        int n = node_->cleanSubscriptions(defferedLeafs);
+        int n = node_->cleanSubscriptions(defferedLeafs, real_subscriber_count);
         subscribersLeftInChildren += n;
 
         if (n == 0)
@@ -1003,7 +1127,12 @@ int SubscriptionNode::cleanSubscriptions(std::deque<std::weak_ptr<SubscriptionNo
         }
     }
 
-    return subscribers.size() + sharedSubscribers.size() + subscribersLeftInChildren;
+    const Settings *settings = ThreadGlobals::getSettings();
+    const bool grace_period_expired = lastUpdate + settings->subscriptionNodeLifetime < std::chrono::steady_clock::now();
+    const int grace_period_fake = static_cast<int>(!grace_period_expired);
+    const size_t node_subscriber_count = subscribers.size() + sharedSubscribers.size();
+    real_subscriber_count += node_subscriber_count;
+    return node_subscriber_count + subscribersLeftInChildren + grace_period_fake;
 }
 
 bool SubscriptionNode::empty() const
@@ -1022,8 +1151,7 @@ void SubscriptionStore::removeSession(const std::shared_ptr<Session> &session)
     std::list<std::shared_ptr<Session>> sessionsToRemove;
 
     {
-        RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-        lock_guard.wrlock();
+        std::unique_lock session_locker(sessions_lock);
 
         auto session_it = sessionsById.find(clientid);
         if (session_it != sessionsById.end() && session_it->second == session)
@@ -1038,10 +1166,10 @@ void SubscriptionStore::removeSession(const std::shared_ptr<Session> &session)
         if (!s)
             continue;
 
-        std::shared_ptr<WillPublish> &will = s->getWill();
+        std::shared_ptr<WillPublish> will = s->getWill();
         if (will)
         {
-            queueWillMessage(will, clientid, s, true);
+            queueOrSendWillMessage(will, s, true);
         }
 
         s.reset();
@@ -1112,8 +1240,7 @@ void SubscriptionStore::removeExpiredSessionsClients()
 
 bool SubscriptionStore::hasDeferredSubscriptionTreeNodesForPurging()
 {
-    RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-    lock_guard.rdlock();
+    std::shared_lock locker(subscriptions_lock);
     return !deferredSubscriptionLeafsForPurging.empty();
 }
 
@@ -1123,8 +1250,7 @@ bool SubscriptionStore::purgeSubscriptionTree()
 
     if (deferredLeavesPresent)
     {
-        RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-        lock_guard.wrlock();
+        std::unique_lock locker(subscriptions_lock);
 
         logger->log(LOG_INFO) << "Rebuilding subscription tree: we have " << deferredSubscriptionLeafsForPurging.size() << " deferred leafs to clean up. Doing some.";
 
@@ -1141,7 +1267,7 @@ bool SubscriptionStore::purgeSubscriptionTree()
             if (node)
             {
                 counter++;
-                node->cleanSubscriptions(deferredSubscriptionLeafsForPurging);
+                node->cleanSubscriptions(deferredSubscriptionLeafsForPurging, subscriptionDeferredCounter);
             }
         }
 
@@ -1149,15 +1275,20 @@ bool SubscriptionStore::purgeSubscriptionTree()
     }
     else
     {
-        RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-        lock_guard.wrlock();
+        std::unique_lock locker(subscriptions_lock);
 
         logger->logf(LOG_INFO, "Rebuilding subscription tree");
-        root.cleanSubscriptions(deferredSubscriptionLeafsForPurging);
+        subscriptionDeferredCounter = 0;
+        root->cleanSubscriptions(deferredSubscriptionLeafsForPurging, subscriptionDeferredCounter);
         logger->log(LOG_INFO) << "Rebuilding subscription tree done, with " << deferredSubscriptionLeafsForPurging.size() << " deferred direct leafs to check";
     }
 
-    return deferredSubscriptionLeafsForPurging.empty();
+    const bool done = !hasDeferredSubscriptionTreeNodesForPurging();
+
+    if (done)
+        subscriptionCount = subscriptionDeferredCounter;
+
+    return done;
 }
 
 bool SubscriptionStore::hasDeferredRetainedMessageNodesForPurging()
@@ -1190,7 +1321,7 @@ bool SubscriptionStore::expireRetainedMessages()
             if (node)
             {
                 counter++;
-                this->expireRetainedMessages(node.get(), limit, deferredRetainedMessageNodeToPurge);
+                this->expireRetainedMessages(node.get(), limit, deferredRetainedMessageNodeToPurge, retainedMessageDeferredCounter);
             }
         }
 
@@ -1202,12 +1333,18 @@ bool SubscriptionStore::expireRetainedMessages()
 
         RWLockGuard lock_guard(&retainedMessagesRwlock);
         lock_guard.wrlock();
-        this->expireRetainedMessages(retainedMessagesRoot.get(), limit, deferredRetainedMessageNodeToPurge);
+        retainedMessageDeferredCounter = 0;
+        this->expireRetainedMessages(retainedMessagesRoot.get(), limit, deferredRetainedMessageNodeToPurge, retainedMessageDeferredCounter);
 
         logger->log(LOG_INFO) << "Expiring retained messages done, with " << deferredRetainedMessageNodeToPurge.size() << " deferred nodes to check.";
     }
 
-    return deferredRetainedMessageNodeToPurge.empty();
+    const bool done = !hasDeferredRetainedMessageNodesForPurging();
+
+    if (done)
+        retainedMessageCount = retainedMessageDeferredCounter;
+
+    return done;
 }
 
 /**
@@ -1227,7 +1364,7 @@ void SubscriptionStore::queueSessionRemoval(const std::shared_ptr<Session> &sess
     queuedSessionRemovals[secondsSinceEpoch].push_back(session);
 }
 
-int64_t SubscriptionStore::getRetainedMessageCount() const
+size_t SubscriptionStore::getRetainedMessageCount() const
 {
     return retainedMessageCount;
 }
@@ -1237,46 +1374,15 @@ uint64_t SubscriptionStore::getSessionCount() const
     return sessionsByIdConst.size();
 }
 
-/**
- * @brief SubscriptionStore::getSubscriptionCount Gets the approximate subscription count and occassionally accurately refreshes.
- * @return
- *
- * With sessions that expire, log off, etc, one would have to validate each subscription's existence to count accurately. It's just not worth
- * it to do so.
- */
-int64_t SubscriptionStore::getSubscriptionCount()
+size_t SubscriptionStore::getSubscriptionCount()
 {
-    return 0;
-
-    /*
-    if (this->lastSubscriptionCountRefreshedAt + std::chrono::minutes(30) > std::chrono::steady_clock::now())
-        return this->subscriptionCount;
-
-    int64_t count = 0;
-
-    {
-        RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-        lock_guard.rdlock();
-
-        countSubscriptions(&root, count);
-        countSubscriptions(&rootDollar, count);
-    }
-
-    {
-        RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-        lock_guard.wrlock();
-
-        lastSubscriptionCountRefreshedAt = std::chrono::steady_clock::now();
-        this->subscriptionCount = count;
-    }
-
-    return count;
-    */
+    return subscriptionCount;
 }
 
-void SubscriptionStore::getRetainedMessages(RetainedMessageNode *this_node, std::vector<RetainedMessage> &outputList,
-                                            const std::chrono::time_point<std::chrono::steady_clock> &limit,
-                                            std::deque<std::weak_ptr<RetainedMessageNode>> &deferred) const
+void SubscriptionStore::getRetainedMessages(
+    RetainedMessageNode *this_node, std::vector<RetainedMessage> &outputList,
+    const std::chrono::time_point<std::chrono::steady_clock> &limit, const size_t limit_count,
+    std::deque<std::weak_ptr<RetainedMessageNode>> &deferred) const
 {
     {
         std::lock_guard<std::mutex> locker(this_node->messageSetMutex);
@@ -1288,12 +1394,27 @@ void SubscriptionStore::getRetainedMessages(RetainedMessageNode *this_node, std:
     {
         const std::shared_ptr<RetainedMessageNode> &child = pair.second;
 
-        if (std::chrono::steady_clock::now() > limit)
+        if (std::chrono::steady_clock::now() > limit || outputList.size() >= limit_count)
             deferred.push_back(child);
         else
-            getRetainedMessages(child.get(), outputList, limit, deferred);
+            getRetainedMessages(child.get(), outputList, limit, limit_count, deferred);
     }
 }
+
+#ifdef TESTING
+std::vector<RetainedMessage> SubscriptionStore::getAllRetainedMessages()
+{
+    RWLockGuard locker(&retainedMessagesRwlock);
+    locker.rdlock();
+
+    const std::shared_ptr<RetainedMessageNode> node = retainedMessagesRoot;
+    std::vector<RetainedMessage> result;
+    std::deque<std::weak_ptr<RetainedMessageNode>> deferred;
+    auto time_limit = std::chrono::time_point<std::chrono::steady_clock>::max();
+    getRetainedMessages(node.get(), result, time_limit, std::numeric_limits<size_t>::max(), deferred);
+    return result;
+}
+#endif
 
 /**
  * @brief SubscriptionStore::getSubscriptions
@@ -1303,15 +1424,22 @@ void SubscriptionStore::getRetainedMessages(RetainedMessageNode *this_node, std:
  * @param outputList
  */
 void SubscriptionStore::getSubscriptions(SubscriptionNode *this_node, const std::string &composedTopic, bool root,
-                                         std::unordered_map<std::string, std::list<SubscriptionForSerializing>> &outputList) const
+                                         std::unordered_map<std::string, std::list<SubscriptionForSerializing>> &outputList,
+                                         std::deque<DeferredGetSubscription> &deferred,
+                                         const std::chrono::time_point<std::chrono::steady_clock> limit) const
 {
+    // No code should make dummy nodes that are null, but still protecting against it.
+    assert(this_node);
+    if (!this_node)
+        return;
+
     for (auto &pair : this_node->getSubscribers())
     {
         const Subscription &node = pair.second;
         std::shared_ptr<Session> ses = node.session.lock();
         if (ses)
         {
-            SubscriptionForSerializing sub(ses->getClientId(), node.qos, node.noLocal, node.retainAsPublished);
+            SubscriptionForSerializing sub(ses->getClientId(), node.qos, node.noLocal, node.retainAsPublished, node.subscriptionIdentifier);
             outputList[composedTopic].push_back(sub);
         }
     }
@@ -1326,62 +1454,89 @@ void SubscriptionStore::getSubscriptions(SubscriptionNode *this_node, const std:
     {
         SubscriptionNode *node = pair.second.get();
         const std::string topicAtNextLevel = root ? pair.first : composedTopic + "/" + pair.first;
-        getSubscriptions(node, topicAtNextLevel, false, outputList);
+        if (std::chrono::steady_clock::now() < limit)
+            getSubscriptions(node, topicAtNextLevel, false, outputList, deferred, limit);
+        else
+            deferred.emplace_back(pair.second, topicAtNextLevel, false);
     }
 
     if (this_node->childrenPlus)
     {
         const std::string topicAtNextLevel = root ? "+" : composedTopic + "/+";
-        getSubscriptions(this_node->childrenPlus.get(), topicAtNextLevel, false, outputList);
+        if (std::chrono::steady_clock::now() < limit)
+            getSubscriptions(this_node->childrenPlus.get(), topicAtNextLevel, false, outputList, deferred, limit);
+        else
+            deferred.emplace_back(this_node->childrenPlus, topicAtNextLevel, false);
     }
 
     if (this_node->childrenPound)
     {
         const std::string topicAtNextLevel = root ? "#" : composedTopic + "/#";
-        getSubscriptions(this_node->childrenPound.get(), topicAtNextLevel, false, outputList);
+        if (std::chrono::steady_clock::now() < limit)
+            getSubscriptions(this_node->childrenPound.get(), topicAtNextLevel, false, outputList, deferred, limit);
+        else
+            deferred.emplace_back(this_node->childrenPound, topicAtNextLevel, false);
     }
 }
 
-void SubscriptionStore::countSubscriptions(SubscriptionNode *this_node, int64_t &count) const
+std::unordered_map<std::string, std::list<SubscriptionForSerializing>> SubscriptionStore::getSubscriptions()
 {
-    if (!this_node)
-        return;
+    std::deque<DeferredGetSubscription> deferred;
+    std::unordered_map<std::string, std::list<SubscriptionForSerializing>> subscriptionCopies;
 
-    for (auto &pair : this_node->getSubscribers())
+    DeferredGetSubscription start(root, "", true);
+
+    deferred.push_front(std::move(start));
+
+    for (; !deferred.empty(); deferred.pop_front())
     {
-        const Subscription &node = pair.second;
-        std::shared_ptr<Session> ses = node.session.lock();
-        if (ses)
+        std::shared_lock locker(subscriptions_lock, std::defer_lock);
+
+        if (globals->quitting)
+            locker.lock();
+        else
         {
-            count++;
+            // TODO: C++ doesn't provide the non-portable pthread functions to avoid these try_lock read locks
+            // from jumping the queue over waiting write locks. But, I'm not quite sure if I want reader
+            // or writer starvation yet anyway...
+
+            const auto try_lock_timeout = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+            while (std::chrono::steady_clock::now() < try_lock_timeout)
+            {
+                if (locker.try_lock())
+                    break;
+
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+
+            if (!locker.owns_lock())
+                locker.lock();
         }
+
+        DeferredGetSubscription &def = deferred.front();
+        std::shared_ptr<SubscriptionNode> node = def.node.lock();
+
+        if (!node)
+            continue;
+
+        const std::chrono::time_point<std::chrono::steady_clock> limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+        getSubscriptions(node.get(), def.composedTopic, def.root, subscriptionCopies, deferred, limit);
     }
 
-    for (auto &pair : this_node->children)
-    {
-        SubscriptionNode *node = pair.second.get();
-        countSubscriptions(node, count);
-    }
-
-    if (this_node->childrenPlus)
-    {
-        countSubscriptions(this_node->childrenPlus.get(), count);
-    }
-
-    if (this_node->childrenPound)
-    {
-        countSubscriptions(this_node->childrenPound.get(), count);
-    }
+    return subscriptionCopies;
 }
 
-void SubscriptionStore::expireRetainedMessages(RetainedMessageNode *this_node, const std::chrono::time_point<std::chrono::steady_clock> &limit,
-                                               std::deque<std::weak_ptr<RetainedMessageNode>> &deferred)
+void SubscriptionStore::expireRetainedMessages(
+    RetainedMessageNode *this_node, const std::chrono::time_point<std::chrono::steady_clock> &limit,
+    std::deque<std::weak_ptr<RetainedMessageNode>> &deferred, size_t &real_message_counter)
 {
     if (this_node->message && this_node->message->hasExpired())
     {
         this_node->message.reset();
-        this->retainedMessageCount--;
     }
+
+    if (this_node->message)
+        real_message_counter++;
 
     auto cpos = this_node->children.begin();
     while (cpos != this_node->children.end())
@@ -1396,30 +1551,33 @@ void SubscriptionStore::expireRetainedMessages(RetainedMessageNode *this_node, c
         }
 
         const std::shared_ptr<RetainedMessageNode> &child = cur->second;
-        expireRetainedMessages(child.get(), limit, deferred);
+        expireRetainedMessages(child.get(), limit, deferred, real_message_counter);
 
         if (child->isOrphaned())
         {
-            this_node->children.erase(cur);
+            const Settings *settings = ThreadGlobals::getSettings();
+            if (child->getMessageSetAt() + settings->retainedMessageNodeLifetime < std::chrono::steady_clock::now())
+                this_node->children.erase(cur);
         }
     }
 }
 
-void SubscriptionStore::saveRetainedMessages(const std::string &filePath, bool sleep_after_limit)
+void SubscriptionStore::saveRetainedMessages(const std::string &filePath, bool in_background)
 {
     logger->logf(LOG_NOTICE, "Saving retained messages to '%s'", filePath.c_str());
 
-    std::vector<RetainedMessage> result;
-    int64_t reserve = std::max<int64_t>(retainedMessageCount, 0);
-    reserve = std::min<int64_t>(reserve, 1000000);
-    result.reserve(reserve);
-
     std::deque<std::weak_ptr<RetainedMessageNode>> deferred;
-
     deferred.push_back(retainedMessagesRoot);
+
+    RetainedMessagesDB db(filePath);
+    db.openWrite();
+
+    size_t total_count = 0;
 
     for (; !deferred.empty(); deferred.pop_front())
     {
+        std::vector<RetainedMessage> result;
+
         {
             RWLockGuard locker(&retainedMessagesRwlock);
             locker.rdlock();
@@ -1430,20 +1588,26 @@ void SubscriptionStore::saveRetainedMessages(const std::string &filePath, bool s
                 continue;
 
             const std::chrono::time_point<std::chrono::steady_clock> limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
-            getRetainedMessages(node.get(), result, limit, deferred);
+            getRetainedMessages(node.get(), result, limit, 10000, deferred);
         }
 
+        if (globals->quitting && in_background)
+        {
+            logger->log(LOG_NOTICE) << "Aborted background saving of retained messages because we're quitting. It will be reinitiated.";
+            db.dontSaveTmpFile();
+            return;
+        }
+
+        total_count += result.size();
+        logger->log(LOG_DEBUG) << "Collected batch of " << result.size() << " retained messages to save.";
+        db.saveData(result);
+
         // Because we only do this operation in background threads or on exit, we don't have to requeue, so can just sleep.
-        if (sleep_after_limit && !deferred.empty())
+        if (in_background && !deferred.empty())
             std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
 
-    logger->log(LOG_DEBUG) << "Collected " << result.size() << " retained messages to save.";
-
-    // Then do the IO without locking the threads.
-    RetainedMessagesDB db(filePath);
-    db.openWrite();
-    db.saveData(result);
+    logger->log(LOG_NOTICE) << "Done saving " << total_count << " retained messages.";
 }
 
 void SubscriptionStore::loadRetainedMessages(const std::string &filePath)
@@ -1454,12 +1618,22 @@ void SubscriptionStore::loadRetainedMessages(const std::string &filePath)
 
         RetainedMessagesDB db(filePath);
         db.openRead();
-        std::list<RetainedMessage> messages = db.readData();
 
-        for (RetainedMessage &rm : messages)
+        size_t count = 0;
+        size_t total_count = 0;
+        do
         {
-            setRetainedMessage(rm.publish, rm.publish.getSubtopics());
-        }
+            std::list<RetainedMessage> messages = db.readData(1000);
+            count = messages.size();
+            total_count += count;
+
+            for (RetainedMessage &rm : messages)
+            {
+                setRetainedMessage(rm.publish, rm.publish.getSubtopics());
+            }
+        } while (count > 0);
+
+        logger->log(LOG_NOTICE) << "Done loading " << total_count << " retained messages.";
     }
     catch (PersistenceFileCantBeOpened &ex)
     {
@@ -1477,8 +1651,7 @@ void SubscriptionStore::saveSessionsAndSubscriptions(const std::string &filePath
     std::unordered_map<std::string, std::list<SubscriptionForSerializing>> subscriptionCopies;
 
     {
-        RWLockGuard lock_guard(&sessionsAndSubscriptionsRwlock);
-        lock_guard.rdlock();
+        std::shared_lock session_locker(sessions_lock);
 
         sessionPointers.reserve(sessionsByIdConst.size());
 
@@ -1486,15 +1659,15 @@ void SubscriptionStore::saveSessionsAndSubscriptions(const std::string &filePath
         {
             sessionPointers.push_back(pair.second);
         }
-
-        getSubscriptions(&root, "", true, subscriptionCopies);
     }
+
+    subscriptionCopies = getSubscriptions();
 
     const std::chrono::time_point<std::chrono::steady_clock> doneCopying = std::chrono::steady_clock::now();
 
     const std::chrono::milliseconds copyDuration = std::chrono::duration_cast<std::chrono::milliseconds>(doneCopying - start);
-    logger->log(LOG_DEBUG) << "Collected " << sessionPointers.size() << " sessions and " << subscriptionCopies.size()
-                           << " subscriptions to save, in " << copyDuration.count() << " ms.";
+    logger->log(LOG_INFO) << "Collected " << sessionPointers.size() << " sessions and " << subscriptionCopies.size()
+                           << " subscriptions to save, in " << copyDuration.count() << " ms (including defer time).";
 
     SessionsAndSubscriptionsDB db(filePath);
     db.openWrite();
@@ -1517,14 +1690,13 @@ void SubscriptionStore::loadSessionsAndSubscriptions(const std::string &filePath
         db.openRead();
         SessionsAndSubscriptionsResult loadedData = db.readData();
 
-        RWLockGuard locker(&sessionsAndSubscriptionsRwlock);
-        locker.wrlock();
+        std::unique_lock session_locker(sessions_lock);
 
         for (std::shared_ptr<Session> &session : loadedData.sessions)
         {
             sessionsById[session->getClientId()] = session;
             queueSessionRemoval(session);
-            queueWillMessage(session->getWill(), session->getClientId(), session);
+            queueWillMessage(session->getWill(), session);
         }
 
         for (auto &pair : loadedData.subscriptions)
@@ -1534,13 +1706,13 @@ void SubscriptionStore::loadSessionsAndSubscriptions(const std::string &filePath
 
             for (const SubscriptionForSerializing &sub : subs)
             {
-                SubscriptionNode *subscriptionNode = getDeepestNode(splitTopic(topic));
+                std::shared_ptr<SubscriptionNode> subscriptionNode = getDeepestNode(splitTopic(topic));
 
                 auto session_it = sessionsByIdConst.find(sub.clientId);
                 if (session_it != sessionsByIdConst.end())
                 {
                     const std::shared_ptr<Session> &ses = session_it->second;
-                    subscriptionNode->addSubscriber(ses, sub.qos, sub.noLocal, sub.retainAsPublished, sub.shareName);
+                    subscriptionNode->addSubscriber(ses, sub.qos, sub.noLocal, sub.retainAsPublished, sub.shareName, sub.subscriptionidentifier);
                 }
 
             }
@@ -1552,25 +1724,28 @@ void SubscriptionStore::loadSessionsAndSubscriptions(const std::string &filePath
     }
 }
 
-void RetainedMessageNode::addPayload(const Publish &publish, int64_t &totalCount)
+ssize_t RetainedMessageNode::addPayload(const Publish &publish)
 {
     std::lock_guard<std::mutex> locker(this->messageSetMutex);
 
     const bool retained_found = message.operator bool();
+    ssize_t result = 0;
 
     if (retained_found)
-        totalCount--;
+        result--;
 
     if (publish.payload.empty())
     {
         if (retained_found)
             message.reset();
-        return;
+        return result;
     }
 
     RetainedMessage rm(publish);
     message = std::make_unique<RetainedMessage>(std::move(rm));
-    totalCount += 1;
+    result++;
+    messageSetAt = std::chrono::steady_clock::now();
+    return result;
 }
 
 /**
@@ -1589,6 +1764,11 @@ std::shared_ptr<RetainedMessageNode> RetainedMessageNode::getChildren(const std:
 bool RetainedMessageNode::isOrphaned() const
 {
     return children.empty() && !message;
+}
+
+const std::chrono::time_point<std::chrono::steady_clock> RetainedMessageNode::getMessageSetAt() const
+{
+    return this->messageSetAt;
 }
 
 QueuedWill::QueuedWill(const std::shared_ptr<WillPublish> &will, const std::shared_ptr<Session> &session) :

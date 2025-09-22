@@ -14,27 +14,24 @@ See LICENSE for license details.
 #include <list>
 #include <cassert>
 
-#include "utils.h"
+#include "globals.h"
+#include "threaddata.h"
 #include "threadglobals.h"
+#include "utils.h"
 #include "subscriptionstore.h"
-#include "mainapp.h"
 #include "exceptions.h"
 #include "acksender.h"
 
 // constructor for parsing incoming packets
-MqttPacket::MqttPacket(CirBuf &buf, size_t packet_len, size_t fixed_header_length, std::shared_ptr<Client> &sender) :
-    bites(packet_len),
-    fixed_header_length(fixed_header_length),
-    sender(sender)
+MqttPacket::MqttPacket(std::vector<char> &&packet_bytes, size_t fixed_header_length, std::shared_ptr<Client> &sender) :
+    bites(std::move(packet_bytes)),
+    fixed_header_length(fixed_header_length)
 {
-    assert(packet_len > 0);
+    if (bites.size() < MQTT_HEADER_LENGH) // All calling contexts prevent this, but just making sure.
+        throw ProtocolError("Packet is smaller than minimum length.", ReasonCodes::MalformedPacket);
 
-    if (packet_len > sender->getMaxIncomingPacketSize())
-    {
+    if (bites.size() > sender->getMaxIncomingPacketSize())
         throw ProtocolError("Incoming packet size exceeded.", ReasonCodes::PacketTooLarge);
-    }
-
-    buf.read(bites.data(), packet_len);
 
     protocolVersion = sender->getProtocolVersion();
     first_byte = bites[0];
@@ -107,17 +104,10 @@ MqttPacket::MqttPacket(const UnsubAck &unsubAck) :
     calculateRemainingLength();
 }
 
-size_t MqttPacket::setClientSpecificPropertiesAndGetRequiredSizeForPublish(const ProtocolVersion protocolVersion, Publish &publish) const
+MqttPacket::MqttPacket(const ProtocolVersion protocolVersion, const Publish &_publish) :
+    MqttPacket(protocolVersion, _publish, _publish.qos, _publish.topicAlias, _publish.skipTopic, _publish.subscriptionIdentifier, std::optional<std::string>())
 {
-    size_t result = publish.getLengthWithoutFixedHeader();
-    if (protocolVersion >= ProtocolVersion::Mqtt5)
-    {
-        publish.setClientSpecificProperties();
 
-        const size_t proplen = publish.propertyBuilder ? publish.propertyBuilder->getLength() : 1;
-        result += proplen;
-    }
-    return result;
 }
 
 /**
@@ -127,28 +117,68 @@ size_t MqttPacket::setClientSpecificPropertiesAndGetRequiredSizeForPublish(const
  *
  * Important to note here is that there are two concepts here: writing the byte array for sending to clients, and setting the data in publishData. The latter
  * will only have stuff important for internal logic. In other words, it won't contain the payload.
+ *
+ * The extra parameters are for overriding certain properties of the publish, because the receiving client wants it differently. Use the other overload
+ * if you just want the publish object's data.
  */
-MqttPacket::MqttPacket(const ProtocolVersion protocolVersion, Publish &_publish) :
-    bites(setClientSpecificPropertiesAndGetRequiredSizeForPublish(protocolVersion, _publish))
+MqttPacket::MqttPacket(const ProtocolVersion protocolVersion, const Publish &_publish, const uint8_t _qos, const uint16_t _topic_alias,
+                       const bool _skip_topic, const uint32_t subscriptionIdentifier, const std::optional<std::string> &topic_override)
 {
-    if (_publish.topic.length() > 0xFFFF)
+    this->protocolVersion = protocolVersion;
+    this->publishData.client_id = _publish.client_id;
+    this->publishData.username = _publish.username;
+    this->publishData.skipTopic = _skip_topic;
+    this->publishData.qos = _qos;
+    this->publishData.retain = _publish.retain;
+    this->publishData.topicAlias = _topic_alias;
+    this->packetType = PacketType::PUBLISH;
+
+    if (!this->publishData.skipTopic)
+        this->publishData.topic = topic_override.value_or(_publish.topic);
+
+    if (this->publishData.topic.length() > 0xFFFF)
     {
         throw ProtocolError("Topic path too long.", ReasonCodes::ProtocolError);
     }
 
-    this->protocolVersion = protocolVersion;
-
-    this->publishData.client_id = _publish.client_id;
-    this->publishData.username = _publish.username;
-
-    if (!_publish.skipTopic)
-        this->publishData.topic = _publish.topic;
-
-    packetType = PacketType::PUBLISH;
-    this->publishData.qos = _publish.qos;
     first_byte = static_cast<char>(packetType) << 4;
-    first_byte |= (_publish.qos << 1);
-    first_byte |= (static_cast<char>(_publish.retain) & 0b00000001);
+    first_byte |= (this->publishData.qos << 1);
+    first_byte |= (static_cast<char>(publishData.retain) & 0b00000001);
+
+    std::optional<Mqtt5PropertyBuilder> property_builder;
+
+    if (protocolVersion >= ProtocolVersion::Mqtt5)
+    {
+        if (_publish.expireInfo)
+            this->publishData.setExpireAfter(_publish.expireInfo->getCurrentTimeToExpire().count());
+
+        this->publishData.correlationData = _publish.correlationData;
+        this->publishData.responseTopic = _publish.responseTopic;
+        this->publishData.contentType = _publish.contentType;
+        this->publishData.payloadUtf8 = _publish.payloadUtf8;
+        this->publishData.userProperties = _publish.userProperties;
+        this->publishData.subscriptionIdentifier = subscriptionIdentifier;
+
+        property_builder = this->publishData.getPropertyBuilder();
+    }
+
+    size_t len = 0;
+
+    // Calculate length
+    {
+        len += 2; // topic string length field
+        if (!this->publishData.skipTopic)
+            len += this->publishData.topic.length();
+        len += _publish.payload.length();
+
+        if (this->publishData.qos)
+            len += 2;
+
+        if (protocolVersion >= ProtocolVersion::Mqtt5)
+            len += property_builder ? property_builder->getLength() : 1;
+    }
+
+    bites.resize(len);
 
     writeString(publishData.topic);
 
@@ -156,40 +186,19 @@ MqttPacket::MqttPacket(const ProtocolVersion protocolVersion, Publish &_publish)
     {
         // Reserve the space for the packet id, which will be assigned later.
         packet_id_pos = pos;
-#ifndef NDEBUG
         char zero[2] = {0,0};
         writeBytes(zero, 2);
-#else
-        advancePos(2);
-#endif
     }
 
     if (protocolVersion >= ProtocolVersion::Mqtt5)
-    {
-        // Step 1: make certain properties available as objects, because FlashMQ needs access to them for internal logic (only ACL checking at this point).
-        if (_publish.hasUserProperties())
-        {
-            this->publishData.constructPropertyBuilder();
-            this->publishData.propertyBuilder->setNewUserProperties(_publish.propertyBuilder->getUserProperties());
-        }
-
-        // Step 2: this line will make sure the whole byte array containing all properties as flat bytes is present in the 'bites' vector,
-        // which is sent to the subscribers.
-        writeProperties(_publish.propertyBuilder);
-
-        // And again, even though the expiry info has been written in the byte array, we need to store them in the publish object too,
-        // in case we use that, like when queueing QoS packets.
-        if (_publish.getHasExpireInfo())
-        {
-            this->publishData.setExpireAfter(_publish.getExpiresAfter().count());
-        }
-    }
+        writeProperties(property_builder);
 
     payloadStart = pos;
     payloadLen = _publish.payload.length();
 
     writeBytes(_publish.payload.c_str(), _publish.payload.length());
     calculateRemainingLength();
+    assert(pos == bites.size());
 }
 
 MqttPacket::MqttPacket(const PubResponse &pubAck) :
@@ -248,13 +257,66 @@ MqttPacket::MqttPacket(const Auth &auth) :
 }
 
 MqttPacket::MqttPacket(const Connect &connect) :
-    bites(connect.getLengthWithoutFixedHeader()),
     protocolVersion(connect.protocolVersion),
     packetType(PacketType::CONNECT)
 {
     first_byte = static_cast<char>(packetType) << 4;
-
     const std::string_view magicString = connect.getMagicString();
+
+    std::optional<Mqtt5PropertyBuilder> properties;
+
+    // If absent, the other side has to assume 0.
+    if (connect.sessionExpiryInterval)
+        non_optional(properties)->writeSessionExpiry(connect.sessionExpiryInterval);
+
+    // We tell the other side they can send us topics with aliases, if set.
+    if (connect.maxIncomingTopicAliasValue)
+        non_optional(properties)->writeMaxTopicAliases(connect.maxIncomingTopicAliasValue);
+
+    if (connect.authenticationMethod)
+        non_optional(properties)->writeAuthenticationMethod(connect.authenticationMethod.value());
+
+    if (connect.authenticationData)
+        non_optional(properties)->writeAuthenticationData(connect.authenticationData.value());
+
+    if (connect.fmq_client_group_id)
+        non_optional(properties)->writeUserProperty(FMQ_CLIENT_GROUP_ID, connect.fmq_client_group_id.value());
+
+    std::optional<Mqtt5PropertyBuilder> will_properties;
+
+    if (connect.will && this->protocolVersion >= ProtocolVersion::Mqtt5)
+        will_properties = connect.will->getPropertyBuilder();
+
+    size_t len = 0;
+
+    // Calculate length
+    {
+        len += connect.clientid.length() + 2;
+
+        len += magicString.length();
+        len += 6; // header stuff, lengths, keep-alive
+
+        if (this->protocolVersion >= ProtocolVersion::Mqtt5)
+            len += properties ? properties->getLength() : 1;
+
+        if (connect.will)
+        {
+            if (this->protocolVersion >= ProtocolVersion::Mqtt5)
+                len += will_properties ? will_properties->getLength() : 1;
+
+            len += connect.will->topic.length() + 2;
+            len += connect.will->payload.length() + 2;
+        }
+
+        if (connect.username.has_value())
+            len += connect.username->size() + 2;
+
+        if (connect.password.has_value())
+            len += connect.password->size() + 2;
+    }
+
+    bites.resize(len);
+
     writeString(magicString);
 
     uint8_t protocolVersionByte = static_cast<uint8_t>(protocolVersion);
@@ -279,7 +341,7 @@ MqttPacket::MqttPacket(const Connect &connect) :
 
     if (connect.protocolVersion >= ProtocolVersion::Mqtt5)
     {
-        writeProperties(connect.propertyBuilder);
+        writeProperties(properties);
     }
 
     writeString(connect.clientid);
@@ -288,7 +350,7 @@ MqttPacket::MqttPacket(const Connect &connect) :
     {
         if (connect.protocolVersion >= ProtocolVersion::Mqtt5)
         {
-            writeProperties(connect.will->propertyBuilder);
+            writeProperties(will_properties);
         }
 
         writeString(connect.will->topic);
@@ -301,20 +363,43 @@ MqttPacket::MqttPacket(const Connect &connect) :
         writeString(connect.password.value());
 
     calculateRemainingLength();
+    assert(pos == bites.size());
 }
 
 MqttPacket::MqttPacket(const Subscribe &subscribe) :
-    bites(subscribe.getLengthWithoutFixedHeader()),
+    protocolVersion(subscribe.protocolVersion),
     packetType(PacketType::SUBSCRIBE)
 {
     first_byte = static_cast<char>(packetType) << 4;
     first_byte |= 2; // required reserved bit
 
+    std::optional<Mqtt5PropertyBuilder> properties;
+
+    if (subscribe.protocolVersion >= ProtocolVersion::Mqtt5)
+    {
+        if (subscribe.subscriptionIdentifier > 0)
+            non_optional(properties)->writeSubscriptionIdentifier(subscribe.subscriptionIdentifier);
+    }
+
+    size_t len = 0;
+
+    // Calculate length
+    {
+        len += subscribe.topic.size() + 2;
+        len += 2; // packet id
+        len += 1; // requested QoS
+
+        if (subscribe.protocolVersion >= ProtocolVersion::Mqtt5)
+            len += properties ? properties->getLength() : 1;
+    }
+
+    bites.resize(len);
+
     writeUint16(subscribe.packetId);
 
     if (subscribe.protocolVersion >= ProtocolVersion::Mqtt5)
     {
-        writeProperties(subscribe.propertyBuilder);
+        writeProperties(properties);
     }
 
     writeString(subscribe.topic);
@@ -325,7 +410,7 @@ MqttPacket::MqttPacket(const Subscribe &subscribe) :
     }
     else
     {
-        SubscriptionOptionsByte options(subscribe.qos, subscribe.noLocal, subscribe.retainAsPublished);
+        SubscriptionOptionsByte options(subscribe.qos, subscribe.noLocal, subscribe.retainAsPublished, subscribe.retainHandling);
         writeByte(options.b);
     }
 
@@ -357,6 +442,17 @@ MqttPacket::MqttPacket(const Unsubscribe &unsubscribe) :
 
 void MqttPacket::bufferToMqttPackets(CirBuf &buf, std::vector<MqttPacket> &packetQueueIn, std::shared_ptr<Client> &sender)
 {
+    if (!sender)
+        return;
+
+    if (!sender->getAuthenticated() && sender->getConnectionProtocol() < ConnectionProtocol::WebsocketMqtt && sender->getAcmeRedirectUrl())
+    {
+        if (sender->tryAcmeRedirect())
+            return;
+        else if (sender->getConnectionProtocol() == ConnectionProtocol::AcmeOnly)
+            throw BadClientException("Non-ACME request on ACME-only listener");
+    }
+
     while (buf.usedBytes() >= MQTT_HEADER_LENGH)
     {
         // Determine the packet length by decoding the variable length
@@ -400,14 +496,15 @@ void MqttPacket::bufferToMqttPackets(CirBuf &buf, std::vector<MqttPacket> &packe
 
         if (packet_length <= buf.usedBytes())
         {
-            packetQueueIn.emplace_back(buf, packet_length, fixed_header_length, sender);
+            std::vector<char> packet_bytes = buf.readToVector(packet_length);
+            packetQueueIn.emplace_back(std::move(packet_bytes), fixed_header_length, sender);
         }
         else
             break;
     }
 }
 
-void MqttPacket::handle()
+HandleResult MqttPacket::handle(std::shared_ptr<Client> &sender)
 {
     // For clients that send packets before they even receive a connack.
     if (protocolVersion == ProtocolVersion::None)
@@ -415,8 +512,8 @@ void MqttPacket::handle()
 
     // It may be a stale client. This is especially important for when a session is picked up by another client. The old client
     // may still have stale data in the buffer, causing action on the session otherwise.
-    if (sender->isBeingDisconnected())
-        return;
+    if (sender->getDisconnectStage() > DisconnectStage::NotInitiated)
+        return HandleResult::Done;
 
     if (packetType == PacketType::Reserved)
         throw ProtocolError("Packet type 0 specified, which is reserved and invalid.", ReasonCodes::MalformedPacket);
@@ -429,45 +526,53 @@ void MqttPacket::handle()
         }
 
         if (!(packetType == PacketType::CONNECT || packetType == PacketType::AUTH || packetType == PacketType::DISCONNECT ||
-              packetType == PacketType::PINGREQ || packetType == PacketType::PINGRESP || packetType == PacketType::CONNACK))
+              packetType == PacketType::CONNACK))
         {
+            if (sender->getAsyncAuthenticating())
+                return HandleResult::Defer;
+
             exceptionOnNonMqtt(this->bites);
+
+            if (sender->preAuthPacketCounter++ > 200)
+                throw ProtocolError("Too many pre-auth packets dropped", ReasonCodes::ProtocolError);
 
             logger->log(LOG_WARNING) << "Unapproved packet type (" << packetTypeToString(packetType)
                                      << ") from non-authenticated client " << sender->repr() << ". Dropping packet.";
-            return;
+            return HandleResult::Done;
         }
     }
 
     if (packetType == PacketType::PUBLISH)
-        handlePublish();
+        handlePublish(sender);
     else if (packetType == PacketType::PUBACK)
-        handlePubAck();
+        handlePubAck(sender);
     else if (packetType == PacketType::PUBREC)
-        handlePubRec();
+        handlePubRec(sender);
     else if (packetType == PacketType::PUBREL)
-        handlePubRel();
+        handlePubRel(sender);
     else if (packetType == PacketType::PUBCOMP)
-        handlePubComp();
+        handlePubComp(sender);
     else if (packetType == PacketType::PINGREQ)
         sender->writePingResp();
     else if (packetType == PacketType::SUBSCRIBE)
-        handleSubscribe();
+        handleSubscribe(sender);
     else if (packetType == PacketType::UNSUBSCRIBE)
-        handleUnsubscribe();
+        handleUnsubscribe(sender);
     else if (packetType == PacketType::SUBACK)
-        handleSubAck();
+        handleSubAck(sender);
     else if (packetType == PacketType::CONNECT)
-        handleConnect();
+        handleConnect(sender);
     else if (packetType == PacketType::DISCONNECT)
-        handleDisconnect();
+        handleDisconnect(sender);
     else if (packetType == PacketType::CONNACK)
-        handleConnAck();
+        handleConnAck(sender);
     else if (packetType == PacketType::AUTH)
-        handleExtendedAuth();
+        handleExtendedAuth(sender);
+
+    return HandleResult::Done;
 }
 
-ConnectData MqttPacket::parseConnectData()
+ConnectData MqttPacket::parseConnectData(std::shared_ptr<Client> &sender)
 {
     if (this->packetType != PacketType::CONNECT)
         throw std::runtime_error("Packet must be connect packet.");
@@ -542,6 +647,9 @@ ConnectData MqttPacket::parseConnectData()
         const size_t proplen = decodeVariableByteIntAtPos();
         const size_t prop_end_at = pos + proplen;
 
+        std::array<uint8_t, 8> pcounts;
+        pcounts.fill(0);
+
         while (pos < prop_end_at)
         {
             const Mqtt5Properties prop = static_cast<Mqtt5Properties>(readUint8());
@@ -549,33 +657,76 @@ ConnectData MqttPacket::parseConnectData()
             switch (prop)
             {
             case Mqtt5Properties::SessionExpiryInterval:
+                if (pcounts[0]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.session_expire = std::min<uint32_t>(readFourBytesToUint32(), settings.getExpireSessionAfterSeconds());
                 break;
             case Mqtt5Properties::ReceiveMaximum:
+                if (pcounts[1]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.client_receive_max = std::min<int16_t>(readTwoBytesToUInt16(), result.client_receive_max);
                 break;
             case Mqtt5Properties::MaximumPacketSize:
+                if (pcounts[2]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.max_outgoing_packet_size = std::min<uint32_t>(readFourBytesToUint32(), result.max_outgoing_packet_size);
                 break;
             case Mqtt5Properties::TopicAliasMaximum:
+                if (pcounts[3]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.max_outgoing_topic_aliases = std::min<uint16_t>(readTwoBytesToUInt16(), settings.maxOutgoingTopicAliasValue);
                 break;
             case Mqtt5Properties::RequestResponseInformation:
-                result.request_response_information = !!readByte();
+            {
+                if (pcounts[4]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                const uint8_t x = readUint8();
+
+                if (x > 1)
+                    throw ProtocolError(propertyToString(prop) + " must be 0 or 1", ReasonCodes::ProtocolError);
+
+                result.request_response_information = static_cast<bool>(x);
                 break;
+            }
             case Mqtt5Properties::RequestProblemInformation:
-                result.request_problem_information = !!readByte();
+            {
+                if (pcounts[5]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                const uint8_t x = readUint8();
+
+                if (x > 1)
+                    throw ProtocolError(propertyToString(prop) + " must be 0 or 1", ReasonCodes::ProtocolError);
+
+                result.request_problem_information = static_cast<bool>(x);
                 break;
+            }
             case Mqtt5Properties::UserProperty:
-                readUserProperty();
+            {
+                // We (ab)use the publishData for the user properties, because it's there.
+                std::string key = readBytesToString();
+                std::string val = readBytesToString();
+                this->publishData.addUserProperty(std::move(key), std::move(val));
                 break;
+            }
             case Mqtt5Properties::AuthenticationMethod:
             {
+                if (pcounts[6]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.authenticationMethod = readBytesToString();
                 break;
             }
             case Mqtt5Properties::AuthenticationData:
             {
+                if (pcounts[7]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.authenticationData = readBytesToString(false);
                 break;
             }
@@ -583,7 +734,15 @@ ConnectData MqttPacket::parseConnectData()
                 throw ProtocolError("Invalid connect property.", ReasonCodes::ProtocolError);
             }
         }
+
+        result.fmq_client_group_id = publishData.getFirstUserProperty(FMQ_CLIENT_GROUP_ID);
+
+        if (result.fmq_client_group_id.has_value() && result.fmq_client_group_id.value().size() > 24)
+            throw ProtocolError("FMQ Client group ID can't be longer than 24 chars.", ReasonCodes::ImplementationSpecificError);
     }
+
+    if (result.authenticationMethod.empty() && !result.authenticationData.empty())
+        throw ProtocolError("Including authentication data when there is no authentication method is not allowed", ReasonCodes::ProtocolError);
 
     if (result.client_receive_max == 0 || result.max_outgoing_packet_size == 0)
     {
@@ -614,10 +773,11 @@ ConnectData MqttPacket::parseConnectData()
 
         if (protocolVersion == ProtocolVersion::Mqtt5)
         {
-            result.willpublish.constructPropertyBuilder();
-
             const size_t proplen = decodeVariableByteIntAtPos();
             const size_t prop_end_at = pos + proplen;
+
+            std::array<uint8_t, 8> pcounts;
+            pcounts.fill(0);
 
             while (pos < prop_end_at)
             {
@@ -626,43 +786,59 @@ ConnectData MqttPacket::parseConnectData()
                 switch (prop)
                 {
                 case Mqtt5Properties::WillDelayInterval:
+                    if (pcounts[0]++ > 0)
+                        throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                     result.willpublish.will_delay = readFourBytesToUint32();
                     break;
                 case Mqtt5Properties::PayloadFormatIndicator:
-                    result.willpublish.propertyBuilder->writePayloadFormatIndicator(readByte());
+                    if (pcounts[1]++ > 0)
+                        throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                    result.willpublish.payloadUtf8 = static_cast<bool>(readByte());
                     break;
                 case Mqtt5Properties::ContentType:
                 {
-                    const std::string contentType = readBytesToString();
-                    result.willpublish.propertyBuilder->writeContentType(contentType);
+                    if (pcounts[2]++ > 0)
+                        throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                    result.willpublish.contentType = readBytesToString();
                     break;
                 }
                 case Mqtt5Properties::ResponseTopic:
                 {
-                    const std::string responseTopic = readBytesToString(true, true);
-                    result.willpublish.propertyBuilder->writeResponseTopic(responseTopic);
+                    if (pcounts[3]++ > 0)
+                        throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                    result.willpublish.responseTopic = readBytesToString(true, true);
+
+                    if (result.willpublish.responseTopic->empty())
+                        throw ProtocolError("Response topic in will cannot be empty", ReasonCodes::ProtocolError);
+
                     break;
                 }
                 case Mqtt5Properties::MessageExpiryInterval:
                 {
+                    if (pcounts[4]++ > 0)
+                        throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                     const uint32_t expiresAfter = readFourBytesToUint32();
                     result.willpublish.setExpireAfter(expiresAfter);
                     break;
                 }
                 case Mqtt5Properties::CorrelationData:
                 {
-                    const std::string correlationData = readBytesToString(false);
-                    result.willpublish.propertyBuilder->writeCorrelationData(correlationData);
+                    if (pcounts[5]++ > 0)
+                        throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                    result.willpublish.correlationData = readBytesToString(false);
                     break;
                 }
                 case Mqtt5Properties::UserProperty:
                 {
-                    result.willpublish.constructPropertyBuilder();
-
                     std::string key = readBytesToString();
-                    std::string value = readBytesToString();
-
-                    result.willpublish.propertyBuilder->writeUserProperty(std::move(key), std::move(value));
+                    std::string val = readBytesToString();
+                    result.willpublish.addUserProperty(std::move(key), std::move(val));
                     break;
                 }
                 default:
@@ -673,8 +849,27 @@ ConnectData MqttPacket::parseConnectData()
 
         result.willpublish.topic = readBytesToString(true, true);
 
+        if (result.willpublish.topic.empty())
+        {
+            logger->log(LOG_WARNING) << "Empty will topic is not allowed. Dropping will for client " << sender->repr() << ".";
+            result.will_flag = false;
+        }
+
         uint16_t will_payload_length = readTwoBytesToUInt16();
         result.willpublish.payload = std::string(readBytes(will_payload_length), will_payload_length);
+
+        if (result.willpublish.payloadUtf8 && !isValidUtf8Generic(result.willpublish.payload))
+        {
+            throw ProtocolError("Will payload announced as UTF8, but it's not valid.", ReasonCodes::PayloadFormatInvalid);
+        }
+    }
+    else
+    {
+        if (result.will_retain)
+            throw ProtocolError("Will retain bit can't be set without will.", ReasonCodes::ProtocolError);
+
+        if (result.will_qos != 0)
+            throw ProtocolError("Will QoS must be 0 when there is no will.", ReasonCodes::ProtocolError);
     }
 
     if (user_name_flag)
@@ -735,6 +930,9 @@ ConnAckData MqttPacket::parseConnAckData()
         const size_t proplen = decodeVariableByteIntAtPos();
         const size_t prop_end_at = pos + proplen;
 
+        std::array<uint8_t, 16> pcounts;
+        pcounts.fill(0);
+
         while (pos < prop_end_at)
         {
             const Mqtt5Properties prop = static_cast<Mqtt5Properties>(readUint8());
@@ -742,28 +940,51 @@ ConnAckData MqttPacket::parseConnAckData()
             switch (prop)
             {
             case Mqtt5Properties::SessionExpiryInterval:
+                if (pcounts[0]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.session_expire = std::min<uint32_t>(readFourBytesToUint32(), result.session_expire);
                 break;
             case Mqtt5Properties::ReceiveMaximum:
+                if (pcounts[1]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.client_receive_max = std::min<int16_t>(readTwoBytesToUInt16(), result.client_receive_max);
                 break;
             case Mqtt5Properties::MaximumQoS:
+                if (pcounts[2]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.max_qos = std::min<uint8_t>(readUint8(), result.max_qos);
                 break;
             case Mqtt5Properties::RetainAvailable:
+                if (pcounts[3]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.retained_available = static_cast<bool>(readByte());
                 break;
             case Mqtt5Properties::MaximumPacketSize:
+                if (pcounts[4]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.max_outgoing_packet_size = std::min<uint32_t>(readFourBytesToUint32(), result.max_outgoing_packet_size);
                 break;
             case Mqtt5Properties::AssignedClientIdentifier:
+                if (pcounts[5]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.assigned_client_id = readBytesToString();
                 break;
             case Mqtt5Properties::TopicAliasMaximum:
+                if (pcounts[6]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
                 result.max_outgoing_topic_aliases = std::min<uint16_t>(readTwoBytesToUInt16(), settings.maxOutgoingTopicAliasValue);
                 break;
             case Mqtt5Properties::ReasonString:
             {
+                if (pcounts[7]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 const std::string reason = readBytesToString();
                 logger->logf(LOG_NOTICE, "ConnAck reason string: %s", reason.c_str());
                 break;
@@ -775,27 +996,51 @@ ConnAckData MqttPacket::parseConnAckData()
                 break;
             }
             case Mqtt5Properties::WildcardSubscriptionAvailable:
+                if (pcounts[8]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 readByte();
                 break;
             case Mqtt5Properties::SubscriptionIdentifierAvailable:
+                if (pcounts[9]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 readByte();
                 break;
             case Mqtt5Properties::SharedSubscriptionAvailable:
+                if (pcounts[10]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.shared_subscriptions_available = !!readByte();
                 break;
             case Mqtt5Properties::ServerKeepAlive:
+                if (pcounts[11]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.keep_alive = readTwoBytesToUInt16();
                 break;
             case Mqtt5Properties::ResponseInformation:
+                if (pcounts[12]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.response_information = readBytesToString();
                 break;
             case Mqtt5Properties::ServerReference:
+                if (pcounts[13]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.server_reference = readBytesToString();
                 break;
             case Mqtt5Properties::AuthenticationMethod:
+                if (pcounts[14]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.authMethod = readBytesToString();
                 break;
             case Mqtt5Properties::AuthenticationData:
+                if (pcounts[15]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.authData = readBytesToString();
                 break;
             default:
@@ -807,23 +1052,23 @@ ConnAckData MqttPacket::parseConnAckData()
     return result;
 }
 
-void MqttPacket::handleConnect()
+void MqttPacket::handleConnect(std::shared_ptr<Client> &sender)
 {
     if (sender->hasConnectPacketSeen())
         throw ProtocolError("Client already sent a CONNECT.", ReasonCodes::ProtocolError);
 
-    std::shared_ptr<SubscriptionStore> subscriptionStore = MainApp::getMainApp()->getSubscriptionStore();
+    std::shared_ptr<SubscriptionStore> subscriptionStore = globals->subscriptionStore;
 
-    Authentication &authentication = *ThreadGlobals::getAuth();
+    Authentication &authentication = ThreadGlobals::getThreadData()->authentication;
 
-    ThreadData *threadData = ThreadGlobals::getThreadData();
+    ThreadData *threadData = ThreadGlobals::getThreadData().get();
     threadData->mqttConnectCounter.inc();
 
-    ConnectData connectData = parseConnectData();
+    ConnectData connectData = parseConnectData(sender);
     sender->setHasConnectPacketSeen();
     sender->setProtocolVersion(this->protocolVersion);
 
-    sender->setBridge(connectData.bridge);
+    sender->setClientType(connectData.bridge ? ClientType::Mqtt3DefactoBridge : ClientType::Normal);
 
     if (this->protocolVersion == ProtocolVersion::None)
     {
@@ -834,7 +1079,7 @@ void MqttPacket::handleConnect()
 
         ConnAck connAck(fuzzyProtocolVersion, ReasonCodes::UnsupportedProtocolVersion);
         MqttPacket response(connAck);
-        sender->setReadyForDisconnect();
+        sender->setDisconnectStage(DisconnectStage::SendPendingAppData);
         sender->writeMqttPacket(response);
         sender->setDisconnectReason("Unsupported protocol version");
 
@@ -849,7 +1094,7 @@ void MqttPacket::handleConnect()
     {
         ConnAck connAck(protocolVersion, ReasonCodes::BadUserNameOrPassword);
         MqttPacket response(connAck);
-        sender->setReadyForDisconnect();
+        sender->setDisconnectStage(DisconnectStage::SendPendingAppData);
         sender->writeMqttPacket(response);
         logger->logf(LOG_ERR, "Username has invalid UTF8: %s", connectData.username.value().c_str());
         return;
@@ -879,7 +1124,7 @@ void MqttPacket::handleConnect()
         ConnAck connAck(protocolVersion, ReasonCodes::ClientIdentifierNotValid);
         MqttPacket response(connAck);
         sender->setDisconnectReason("Invalid clientID");
-        sender->setReadyForDisconnect();
+        sender->setDisconnectStage(DisconnectStage::SendPendingAppData);
         sender->writeMqttPacket(response);
         return;
     }
@@ -905,12 +1150,22 @@ void MqttPacket::handleConnect()
         username = certificateUsername.value();
     }
 
-    sender->setClientProperties(protocolVersion, connectData.client_id, username, true, connectData.keep_alive,
+    sender->setClientProperties(protocolVersion, connectData.client_id, connectData.fmq_client_group_id, username, true, connectData.keep_alive,
                                 connectData.max_outgoing_packet_size, connectData.max_outgoing_topic_aliases);
 
     if (settings.willsEnabled && connectData.will_flag)
     {
-        sender->stageWill(std::move(connectData.willpublish));
+        if (connectData.will_qos > sender->getMaxQos())
+        {
+            if (sender->getProtocolVersion() >= ProtocolVersion::Mqtt5 || sender->getMqtt3QoSExceedAction() == Mqtt3QoSExceedAction::Disconnect)
+            {
+                throw ProtocolError("QoS exceeds configured maximum", ReasonCodes::QosNotSupported);
+            }
+        }
+        else
+        {
+            sender->stageWill(std::move(connectData.willpublish));
+        }
     }
 
     // Stage connack, for immediate or delayed use when auth succeeds.
@@ -932,13 +1187,14 @@ void MqttPacket::handleConnect()
             connAck->propertyBuilder = std::make_shared<Mqtt5PropertyBuilder>();
             connAck->propertyBuilder->writeSessionExpiry(connectData.session_expire);
             connAck->propertyBuilder->writeReceiveMax(settings.maxQosMsgPendingPerClient);
-            connAck->propertyBuilder->writeRetainAvailable(settings.retainedMessagesMode == RetainedMessagesMode::Enabled);
+            connAck->propertyBuilder->writeMaxQoS(sender->getMaxQos());
+            connAck->propertyBuilder->writeRetainAvailable(settings.retainedMessagesMode <= RetainedMessagesMode::EnabledWithoutPersistence);
             connAck->propertyBuilder->writeMaxPacketSize(sender->getMaxIncomingPacketSize());
             if (clientIdGenerated)
                 connAck->propertyBuilder->writeAssignedClientId(connectData.client_id);
             connAck->propertyBuilder->writeMaxTopicAliases(sender->getMaxIncomingTopicAliasValue());
             connAck->propertyBuilder->writeWildcardSubscriptionAvailable(1);
-            connAck->propertyBuilder->writeSubscriptionIdentifiersAvailable(0);
+            connAck->propertyBuilder->writeSubscriptionIdentifiersAvailable(static_cast<uint8_t>(settings.subscriptionIdentifierEnabled));
             connAck->propertyBuilder->writeSharedSubscriptionAvailable(1);
             connAck->propertyBuilder->writeServerKeepAlive(connectData.keep_alive);
 
@@ -973,7 +1229,7 @@ void MqttPacket::handleConnect()
     }
     else if (connectData.authenticationMethod.empty())
     {
-        authResult = authentication.unPwdCheck(connectData.client_id, username, connectData.password, getUserProperties(), sender, allowAnonymous);
+        authResult = authentication.loginCheck(connectData.client_id, username, connectData.password, getUserProperties(), sender, allowAnonymous);
     }
     else
     {
@@ -987,9 +1243,13 @@ void MqttPacket::handleConnect()
     {
         threadData->continuationOfAuthentication(sender, authResult, connectData.authenticationMethod, authReturnData);
     }
+    else
+    {
+        sender->setAsyncAuthenticating();
+    }
 }
 
-void MqttPacket::handleConnAck()
+void MqttPacket::handleConnAck(std::shared_ptr<Client> &sender)
 {
     if (!sender->isOutgoingConnection())
         return;
@@ -1003,7 +1263,7 @@ void MqttPacket::handleConnAck()
 
     if (data.reasonCode != ReasonCodes::Success)
     {
-        throw std::runtime_error(formatString("Client '%s' connection failed. Reason code: %d", sender->repr().c_str(), data.reasonCode));
+        throw ProtocolError("MQTT connect reject: " + reasonCodeToString(data.reasonCode), data.reasonCode);
     }
 
     if (!settings->allowUnsafeClientidChars && containsDangerousCharacters(data.assigned_client_id))
@@ -1024,12 +1284,15 @@ void MqttPacket::handleConnAck()
 
     logger->logf(LOG_NOTICE, "Bridge '%s' connection established. Subscribing to topics.", sender->repr().c_str());
 
-    std::shared_ptr<SubscriptionStore> store = MainApp::getMainApp()->getSubscriptionStore();
+    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
     std::shared_ptr<Session> session = bridgeState->session.lock();
 
     // Should be impossible.
     if (!session)
         return;
+
+    if (protocolVersion >= ProtocolVersion::Mqtt311 && !data.sessionPresent)
+        session->resetQoSData();
 
     const uint16_t keepalive = data.keep_alive ? data.keep_alive : bridgeState->c.keepalive;
 
@@ -1039,8 +1302,6 @@ void MqttPacket::handleConnAck()
 
     sender->setClientProperties(true, keepalive, data.max_outgoing_packet_size, effectiveMaxOutgoingTopicAliases, realRetainedAvailable);
     session->setSessionProperties(data.client_receive_max, bridgeState->c.localSessionExpiryInterval, bridgeState->c.localCleanStart, bridgeState->c.protocolVersion);
-
-    ThreadGlobals::getThreadData()->queueClientNextKeepAliveCheckLocked(sender, true);
 
     // This resubscribes also when there is already a session with subscriptions remotely, but that is required when you change QoS levels, for instance. It
     // will not unsubscribe, so it will add to the existing subscriptions.
@@ -1053,7 +1314,14 @@ void MqttPacket::handleConnAck()
                                << static_cast<int>(real_qos) << ".";
 
         Subscribe s(this->getProtocolVersion(), session->getNextPacketIdLocked(), sub.topic, real_qos);
-        s.noLocal = true;
+
+        /*
+         * 'No local' is not allowed for shared subscriptions in MQTT5. However, when the other side is also FlashMQ,
+         * that behavor can be achieved with the 'fmq_client_group_id' user property.
+         */
+        if (!startsWith(sub.topic, "$share/"))
+            s.noLocal = true;
+
         s.retainAsPublished = true;
         MqttPacket subPacket(s);
         sender->writeMqttPacketAndBlameThisClient(subPacket);
@@ -1067,11 +1335,15 @@ void MqttPacket::handleConnAck()
         logger->log(LOG_DEBUG) << "Bridge '" << sender->repr() << "' subscribing locally to '" << pub.topic << "', QoS="
                                << static_cast<int>(pub.qos) << ".";
 
-        const std::vector<std::string> subtopics = splitTopic(pub.topic);
-        store->addSubscription(sender, subtopics, pub.qos, true, true);
+        std::vector<std::string> subtopics = splitTopic(pub.topic);
+        std::string shareName;
+        std::string _;
+        parseSubscriptionShare(subtopics, shareName, _);
+        const bool no_local = shareName.empty(); // See above about no-local.
+        store->addSubscription(session, subtopics, pub.qos, no_local, true, shareName, 0);
     }
 
-    ThreadGlobals::getThreadData()->publishBridgeState(bridgeState, true);
+    ThreadGlobals::getThreadData()->publishBridgeState(bridgeState, true, {});
 
     session->sendAllPendingQosData();
 }
@@ -1098,6 +1370,9 @@ AuthPacketData MqttPacket::parseAuthData()
         const size_t proplen = decodeVariableByteIntAtPos();
         const size_t prop_end_at = pos + proplen;
 
+        std::array<uint8_t, 4> pcounts;
+        pcounts.fill(0);
+
         while (pos < prop_end_at)
         {
             const Mqtt5Properties prop = static_cast<Mqtt5Properties>(readUint8());
@@ -1105,27 +1380,44 @@ AuthPacketData MqttPacket::parseAuthData()
             switch (prop)
             {
             case Mqtt5Properties::AuthenticationMethod:
+                if (pcounts[0]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.method = readBytesToString();
                 break;
             case Mqtt5Properties::AuthenticationData:
+                if (pcounts[1]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.data = readBytesToString(false);
                 break;
             case Mqtt5Properties::ReasonString:
+                if (pcounts[2]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 readBytesToString();
                 break;
             case Mqtt5Properties::UserProperty:
-                readUserProperty();
+            {
+                // We (ab)use the publishData for the user properties, because it's there.
+                std::string key = readBytesToString();
+                std::string val = readBytesToString();
+                this->publishData.addUserProperty(std::move(key), std::move(val));
                 break;
+            }
             default:
                 throw ProtocolError("Invalid property in auth packet.", ReasonCodes::ProtocolError);
             }
         }
     }
 
+    if (result.method.empty() && !result.data.empty())
+        throw ProtocolError("Including authentication data when there is no authentication method is not allowed", ReasonCodes::ProtocolError);
+
     return result;
 }
 
-void MqttPacket::handleExtendedAuth()
+void MqttPacket::handleExtendedAuth(std::shared_ptr<Client> &sender)
 {
     AuthPacketData data = parseAuthData();
 
@@ -1151,8 +1443,7 @@ void MqttPacket::handleExtendedAuth()
         throw ProtocolError("Trying to reauth when client was not authenticated.", ReasonCodes::ProtocolError);
     }
 
-    Authentication &authentication = *ThreadGlobals::getAuth();
-    ThreadData *threadData = ThreadGlobals::getThreadData();
+    Authentication &authentication = ThreadGlobals::getThreadData()->authentication;
 
     std::string returnData;
     const AuthResult authResult = authentication.extendedAuth(sender->getClientId(), authStage, data.method, data.data,
@@ -1160,7 +1451,11 @@ void MqttPacket::handleExtendedAuth()
 
     if (authResult != AuthResult::async)
     {
-        threadData->continuationOfAuthentication(sender, authResult, data.method, returnData);
+        ThreadGlobals::getThreadData()->continuationOfAuthentication(sender, authResult, data.method, returnData);
+    }
+    else
+    {
+        sender->setAsyncAuthenticating();
     }
 }
 
@@ -1186,6 +1481,9 @@ DisconnectData MqttPacket::parseDisconnectData()
             const size_t proplen = decodeVariableByteIntAtPos();
             const size_t prop_end_at = pos + proplen;
 
+            std::array<uint8_t, 4> pcounts;
+            pcounts.fill(0);
+
             while (pos < prop_end_at)
             {
                 const Mqtt5Properties prop = static_cast<Mqtt5Properties>(readUint8());
@@ -1194,6 +1492,9 @@ DisconnectData MqttPacket::parseDisconnectData()
                 {
                 case Mqtt5Properties::SessionExpiryInterval:
                 {
+                    if (pcounts[0]++ > 0)
+                        throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                     const Settings *settings = ThreadGlobals::getSettings();
                     const uint32_t session_expire = std::min<uint32_t>(readFourBytesToUint32(), settings->getExpireSessionAfterSeconds());
                     result.session_expiry_interval = session_expire;
@@ -1202,17 +1503,28 @@ DisconnectData MqttPacket::parseDisconnectData()
                 }
                 case Mqtt5Properties::ReasonString:
                 {
+                    if (pcounts[1]++ > 0)
+                        throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                     result.reasonString = readBytesToString();
                     break;
                 }
                 case Mqtt5Properties::ServerReference:
                 {
+                    if (pcounts[2]++ > 0)
+                        throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                     readBytesToString();
                     break;
                 }
                 case Mqtt5Properties::UserProperty:
-                    readUserProperty();
+                {
+                    // We (ab)use the publishData for the user properties, because it's there.
+                    std::string key = readBytesToString();
+                    std::string val = readBytesToString();
+                    this->publishData.addUserProperty(std::move(key), std::move(val));
                     break;
+                }
                 default:
                     throw ProtocolError("Invalid property in disconnect.", ReasonCodes::ProtocolError);
                 }
@@ -1223,14 +1535,14 @@ DisconnectData MqttPacket::parseDisconnectData()
     return result;
 }
 
-void MqttPacket::handleDisconnect()
+void MqttPacket::handleDisconnect(std::shared_ptr<Client> &sender)
 {
     if (!sender)
         return;
 
     DisconnectData data = parseDisconnectData();
 
-    std::string disconnectReason = "MQTT Disconnect received (reason '" + reasonCodeToString(data.reasonCode) + "').";
+    std::string disconnectReason = "MQTT Disconnect received (reason '" + reasonCodeToString(data.reasonCode) + "')";
 
     if (!data.reasonString.empty())
         disconnectReason += data.reasonString;
@@ -1244,13 +1556,13 @@ void MqttPacket::handleDisconnect()
 
     logger->logf(LOG_NOTICE, "Client '%s' cleanly disconnecting", sender->repr().c_str());
     sender->setDisconnectReason(disconnectReason);
-    sender->markAsDisconnecting();
+    sender->setDisconnectStage(DisconnectStage::Now);
     if (data.reasonCode == ReasonCodes::Success)
         sender->clearWill();
     ThreadGlobals::getThreadData()->removeClientQueued(sender);
 }
 
-void MqttPacket::handleSubscribe()
+void MqttPacket::handleSubscribe(std::shared_ptr<Client> &sender)
 {
     const char firstByteFirstNibble = (first_byte & 0x0F);
 
@@ -1264,10 +1576,15 @@ void MqttPacket::handleSubscribe()
         throw ProtocolError("Packet ID 0 when subscribing is invalid.", ReasonCodes::MalformedPacket); // [MQTT-2.3.1-1]
     }
 
+    uint32_t subscription_identifier = 0;
+
     if (protocolVersion == ProtocolVersion::Mqtt5)
     {
         const size_t proplen = decodeVariableByteIntAtPos();
         const size_t prop_end_at = pos + proplen;
+
+        std::array<uint8_t, 1> pcounts;
+        pcounts.fill(0);
 
         while (pos < prop_end_at)
         {
@@ -1276,17 +1593,40 @@ void MqttPacket::handleSubscribe()
             switch (prop)
             {
             case Mqtt5Properties::SubscriptionIdentifier:
-                throw ProtocolError("Subscription identifiers not supported", ReasonCodes::ProtocolError);
-            case Mqtt5Properties::UserProperty:
-                readUserProperty();
+            {
+                /*
+                 * This is per-spec, but when you change the setting in a running server, clients that will have already received
+                 * 'subscription identifiers enabled' in the CONNACK won't know that. On the other hand, by keep allowing
+                 * existing clients to use them, a sysop is out of control.
+                 */
+                if (!ThreadGlobals::getSettings()->subscriptionIdentifierEnabled)
+                    throw ProtocolError("Subscription identifiers are disabled.", ReasonCodes::ProtocolError);
+
+                if (pcounts[0]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                subscription_identifier = decodeVariableByteIntAtPos();
+
+                if (subscription_identifier == 0)
+                    throw ProtocolError("Subscription identifier can't be 0", ReasonCodes::ProtocolError);
+
                 break;
+            }
+            case Mqtt5Properties::UserProperty:
+            {
+                // We (ab)use the publishData for the user properties, because it's there.
+                std::string key = readBytesToString();
+                std::string val = readBytesToString();
+                this->publishData.addUserProperty(std::move(key), std::move(val));
+                break;
+            }
             default:
                 throw ProtocolError("Invalid subscribe property.", ReasonCodes::ProtocolError);
             }
         }
     }
 
-    Authentication &authentication = *ThreadGlobals::getAuth();
+    Authentication &authentication = ThreadGlobals::getThreadData()->authentication;
 
     std::forward_list<SubscriptionTuple> deferredSubscribes;
 
@@ -1306,8 +1646,14 @@ void MqttPacket::handleSubscribe()
 
         uint8_t qos = options.getQos();
 
-        const bool noLocal = sender->isBridge() || options.getNoLocal();
-        const bool retainedAsPublished = sender->isBridge() || options.getRetainAsPublished();
+        const bool mqtt3bridge = sender->getClientType() == ClientType::Mqtt3DefactoBridge;
+        const bool noLocal = mqtt3bridge || options.getNoLocal();
+        const bool retainedAsPublished = mqtt3bridge || options.getRetainAsPublished();
+        const RetainHandling retainHandling = options.getRetainHandling();
+
+        logger->log(LOG_SUBSCRIBE)
+            << "Client '" << sender->repr() << "' subscribing to '" << topic
+            << "' with QoS " << static_cast<int>(qos) << ", no_local=" << noLocal << ", retain_as_published=" << retainedAsPublished << ".";
 
         std::vector<std::string> subtopics = splitTopic(topic);
 
@@ -1323,8 +1669,15 @@ void MqttPacket::handleSubscribe()
         if (qos > 2)
             throw ProtocolError("QoS is greater than 2, and/or reserved bytes in QoS field are not 0.", ReasonCodes::MalformedPacket);
 
+        qos = std::min<uint8_t>(qos, sender->getMaxQos());
+
         std::string shareName;
-        parseSubscriptionShare(subtopics, shareName);
+        parseSubscriptionShare(subtopics, shareName, topic);
+
+        if (!shareName.empty() && noLocal)
+        {
+            throw ProtocolError("It is a Protocol Error to set the No Local bit to 1 on a Shared Subscription", ReasonCodes::ProtocolError);
+        }
 
         const Settings *settings = ThreadGlobals::getSettings();
 
@@ -1351,16 +1704,19 @@ void MqttPacket::handleSubscribe()
 
         if (authResult == AuthResult::success || authResult == AuthResult::success_without_retained_delivery)
         {
-            const AuthResult newAuthResult = authentication.aclCheck(sender->getClientId(), sender->getUsername(), topic, subtopics, std::string_view(), AclAccess::subscribe, qos, false, getUserProperties());
+            const AuthResult newAuthResult = authentication.aclCheck(
+                sender->getClientId(), sender->getUsername(), topic, subtopics, shareName, std::string_view(), AclAccess::subscribe, qos,
+                false, std::optional<std::string>(), std::optional<std::string>(), getUserProperties());
 
             // We don't allow upgrading back to success. This gets too complicated between having no additional ACL, having an ACL file, and/or a plugin.
             if (newAuthResult != AuthResult::success)
                 authResult = newAuthResult;
         }
 
-        if (authResult == AuthResult::success || authResult == AuthResult::success_without_retained_delivery)
+        if (authResult == AuthResult::success || authResult == AuthResult::success_without_retained_delivery || authResult == AuthResult::success_but_drop)
         {
-            deferredSubscribes.emplace_front(topic, subtopics, qos, noLocal, retainedAsPublished, shareName, authResult);
+            const uint32_t subscr_id = settings->subscriptionIdentifierEnabled ? subscription_identifier : 0;
+            deferredSubscribes.emplace_front(topic, subtopics, qos, noLocal, retainedAsPublished, shareName, authResult, subscr_id, retainHandling);
             subs_reponse_codes.push_back(static_cast<ReasonCodes>(qos));
         }
         else
@@ -1383,15 +1739,31 @@ void MqttPacket::handleSubscribe()
     MqttPacket response(subAck);
     sender->writeMqttPacket(response);
 
+    std::shared_ptr<Session> session = sender->getSession();
+
     // Adding the subscription will also send publishes for retained messages, so that's why we're doing it at the end.
     for(const SubscriptionTuple &tup : deferredSubscribes)
     {
-        logger->logf(LOG_SUBSCRIBE, "Client '%s' subscribed to '%s' QoS %d", sender->repr().c_str(), tup.topic.c_str(), tup.qos);
-        MainApp::getMainApp()->getSubscriptionStore()->addSubscription(sender, tup.subtopics, tup.qos, tup.noLocal, tup.retainAsPublished, tup.shareName, tup.authResult);
+        if (tup.authResult == AuthResult::success_but_drop)
+            continue;
+
+        auto store = globals->subscriptionStore;
+
+        const AddSubscriptionType add_type = store->addSubscription(
+            session, tup.subtopics, tup.qos, tup.noLocal, tup.retainAsPublished, tup.shareName, tup.subscriptionIdentifier);
+
+        if (tup.authResult == AuthResult::success && tup.shareName.empty())
+        {
+            if ((tup.retainHandling == RetainHandling::SendRetainedMessagesAtSubscribe) ||
+                (tup.retainHandling == RetainHandling::SendRetainedMessagesAtNewSubscribeOnly && add_type == AddSubscriptionType::NewSubscription) )
+            {
+                store->giveClientRetainedMessages(session, tup.subtopics, tup.qos, tup.subscriptionIdentifier);
+            }
+        }
     }
 }
 
-void MqttPacket::handleSubAck()
+void MqttPacket::handleSubAck(std::shared_ptr<Client> &sender)
 {
     if (!sender->isOutgoingConnection())
         return;
@@ -1417,7 +1789,7 @@ void MqttPacket::handleSubAck()
     }
 }
 
-void MqttPacket::handleUnsubscribe()
+void MqttPacket::handleUnsubscribe(std::shared_ptr<Client> &sender)
 {
     const char firstByteFirstNibble = (first_byte & 0x0F);
 
@@ -1443,8 +1815,13 @@ void MqttPacket::handleUnsubscribe()
             switch (prop)
             {
             case Mqtt5Properties::UserProperty:
-                readUserProperty();
+            {
+                // We (ab)use the publishData for the user properties, because it's there.
+                std::string key = readBytesToString();
+                std::string val = readBytesToString();
+                this->publishData.addUserProperty(std::move(key), std::move(val));
                 break;
+            }
             default:
                 throw ProtocolError("Invalid unsubscribe property.", ReasonCodes::ProtocolError);
             }
@@ -1452,17 +1829,30 @@ void MqttPacket::handleUnsubscribe()
     }
 
     int numberOfUnsubs = 0;
+    std::shared_ptr<Session> session = sender->getSession();
 
     while (remainingAfterPos() > 0)
     {
         numberOfUnsubs++;
 
-        std::string topic = readBytesToString();
+        const std::string topic = readBytesToString();
 
         if (topic.empty())
-            throw ProtocolError("Subscribe topic is empty.", ReasonCodes::MalformedPacket);
+            throw ProtocolError("Unsubscribe topic is empty.", ReasonCodes::MalformedPacket);
 
-        MainApp::getMainApp()->getSubscriptionStore()->removeSubscription(sender, topic);
+        if (!isValidSubscribePath(topic))
+            throw ProtocolError("Unsubscribe topic is invalid: " + topic, ReasonCodes::MalformedPacket);
+
+        std::vector<std::string> subtopics = splitTopic(topic);
+        std::string shareName;
+        std::string topic_without_sharename = topic;
+        parseSubscriptionShare(subtopics, shareName, topic_without_sharename);
+
+        globals->subscriptionStore->removeSubscription(session, subtopics, shareName);
+
+        const Authentication &auth = ThreadGlobals::getThreadData()->authentication;
+        auth.onUnsubscribe(session, sender->getClientId(), sender->getUsername(), topic_without_sharename, subtopics, shareName, getUserProperties());
+
         logger->logf(LOG_UNSUBSCRIBE, "Client '%s' unsubscribed from '%s'", sender->repr().c_str(), topic.c_str());
     }
 
@@ -1472,12 +1862,12 @@ void MqttPacket::handleUnsubscribe()
         throw ProtocolError("No topics specified to unsubscribe to.", ReasonCodes::MalformedPacket);
     }
 
-    UnsubAck unsubAck(this->sender->getProtocolVersion(), packet_id, numberOfUnsubs);
+    UnsubAck unsubAck(sender->getProtocolVersion(), packet_id, numberOfUnsubs);
     MqttPacket response(unsubAck);
     sender->writeMqttPacket(response);
 }
 
-void MqttPacket::parsePublishData()
+void MqttPacket::parsePublishData(std::shared_ptr<Client> &sender)
 {
     assert(externallyReceived);
 
@@ -1514,6 +1904,9 @@ void MqttPacket::parsePublishData()
         const size_t proplen = decodeVariableByteIntAtPos();
         const size_t prop_end_at = pos + proplen;
 
+        std::array<uint8_t, 8> pcounts;
+        pcounts.fill(0);
+
         while (pos < prop_end_at)
         {
             const Mqtt5Properties prop = static_cast<Mqtt5Properties>(readUint8());
@@ -1521,10 +1914,15 @@ void MqttPacket::parsePublishData()
             switch (prop)
             {
             case Mqtt5Properties::PayloadFormatIndicator:
-                publishData.constructPropertyBuilder();
-                publishData.propertyBuilder->writePayloadFormatIndicator(readByte());
+                if (pcounts[0]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                publishData.payloadUtf8 = static_cast<bool>(readByte());
                 break;
             case Mqtt5Properties::MessageExpiryInterval:
+                if (pcounts[1]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 publishData.setExpireAfter(readFourBytesToUint32());
                 break;
             case Mqtt5Properties::TopicAlias:
@@ -1535,13 +1933,15 @@ void MqttPacket::parsePublishData()
                 if (!sender)
                     break;
 
+                if (pcounts[2]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 const uint16_t alias_id = readTwoBytesToUInt16();
 
                 if (alias_id == 0)
                     throw ProtocolError("Topic alias ID 0 is invalid.", ReasonCodes::TopicAliasInvalid);
 
-                this->hasTopicAlias = true;
-                this->publishData.topicAlias = alias_id;
+                this->dontReuseBites = true;
 
                 if (publishData.topic.empty())
                 {
@@ -1552,38 +1952,63 @@ void MqttPacket::parsePublishData()
                     sender->setTopicAlias(alias_id, publishData.topic);
                 }
 
+                // Just making clear we don't want to store the alias in the publish object. It has lost its meaning from this point on.
+                assert(this->publishData.topicAlias == 0);
+
                 break;
             }
             case Mqtt5Properties::ResponseTopic:
             {
-                publishData.constructPropertyBuilder();
-                const std::string responseTopic = readBytesToString(true, true);
-                publishData.propertyBuilder->writeResponseTopic(responseTopic);
+                if (pcounts[3]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                publishData.responseTopic = readBytesToString(true, true);
+
+                if (publishData.responseTopic->empty())
+                    throw ProtocolError("Response topic cannot be empty", ReasonCodes::ProtocolError);
+
                 break;
             }
             case Mqtt5Properties::CorrelationData:
             {
-                publishData.constructPropertyBuilder();
-                const std::string correlationData = readBytesToString(false);
-                publishData.propertyBuilder->writeCorrelationData(correlationData);
+                if (pcounts[4]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                publishData.correlationData = readBytesToString(false);
                 break;
             }
             case Mqtt5Properties::UserProperty:
             {
-                readUserProperty();
+                std::string key = readBytesToString();
+                std::string val = readBytesToString();
+                this->publishData.addUserProperty(std::move(key), std::move(val));
                 break;
             }
             case Mqtt5Properties::SubscriptionIdentifier:
             {
+                if (pcounts[5]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                dontReuseBites = true;
+
+#ifndef TESTING
+                if (sender->getClientType() != ClientType::LocalBridge)
+                    throw ProtocolError("Subscription identifiers cannot be sent to servers.", ReasonCodes::ProtocolError);
+
+                // We don't store it, because it should not propagate.
                 decodeVariableByteIntAtPos();
+#else
+                publishData.subscriptionIdentifierTesting = decodeVariableByteIntAtPos();
+#endif
+
                 break;
             }
             case Mqtt5Properties::ContentType:
             {
-                publishData.constructPropertyBuilder();
-                const uint16_t len = readTwoBytesToUInt16();
-                const std::string contentType(readBytes(len), len);
-                publishData.propertyBuilder->writeContentType(contentType);
+                if (pcounts[6]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
+                publishData.contentType = readBytesToString(true, false);
                 break;
             }
             default:
@@ -1597,11 +2022,17 @@ void MqttPacket::parsePublishData()
 
     payloadLen = remainingAfterPos();
     payloadStart = pos;
+
+    // Not using SIMD UTF8 checker because that requires making a copy, and requires being able to deal with large strings.
+    if (publishData.payloadUtf8 && !isValidUtf8Generic(getPayloadView()))
+    {
+        throw ProtocolError("Payload announced as UTF8, but it's not valid.", ReasonCodes::PayloadFormatInvalid);
+    }
 }
 
-void MqttPacket::handlePublish()
+void MqttPacket::handlePublish(std::shared_ptr<Client> &sender)
 {
-    parsePublishData();
+    parsePublishData(sender);
 
 #ifndef NDEBUG
     const bool duplicate = !!(first_byte & 0b00001000);
@@ -1611,7 +2042,40 @@ void MqttPacket::handlePublish()
 
     ThreadGlobals::getThreadData()->receivedMessageCounter.inc();
 
-    Authentication &authentication = *ThreadGlobals::getAuth();
+    /*
+     * Topic prefixing. Currently, remote prefix is removed and local prefixes is added before any ACL checks are
+     * done. That seems to make the most sense.
+     */
+    {
+        const std::optional<std::string> &remote_prefix = sender->getRemotePrefix();
+        const std::optional<std::string> &local_prefix = sender->getLocalPrefix();
+
+        bool topic_changed = false;
+
+        // The size check is to prevent making "remote/haha/" into "" when the remote_prefix is "remote/haha/"
+        if (remote_prefix && startsWith(publishData.topic, *remote_prefix) && publishData.topic.size() > remote_prefix->size())
+        {
+            topic_changed = true;
+            publishData.topic.erase(0, remote_prefix->length());
+        }
+
+        if (local_prefix)
+        {
+            topic_changed = true;
+            publishData.topic = *local_prefix + publishData.topic;
+        }
+
+        if (topic_changed)
+        {
+            dontReuseBites = true;
+            publishData.resplitTopic();
+
+            if (publishData.topic.empty())
+                throw ProtocolError("Empty publish topic", ReasonCodes::ProtocolError);
+        }
+    }
+
+    Authentication &authentication = ThreadGlobals::getThreadData()->authentication;
     const Settings *settings = ThreadGlobals::getSettings();
 
     // Working with a local copy because the subscribing action will modify this->packet_id. See the PublishCopyFactory.
@@ -1625,7 +2089,18 @@ void MqttPacket::handlePublish()
         throw ProtocolError("Retained messages not supported and 'retained_messages_mode' set to 'disconnect_with_error'.", ReasonCodes::RetainNotSupported);
     }
 
-    if (publishData.qos == 2 && sender->getSession()->incomingQoS2MessageIdInTransit(_packet_id))
+    if (publishData.qos > sender->getMaxQos())
+    {
+        if (sender->getProtocolVersion() >= ProtocolVersion::Mqtt5 || sender->getMqtt3QoSExceedAction() == Mqtt3QoSExceedAction::Disconnect)
+        {
+            throw ProtocolError("QoS exceeds configured maximum", ReasonCodes::QosNotSupported);
+        }
+        else if (sender->getMqtt3QoSExceedAction() == Mqtt3QoSExceedAction::Drop)
+        {
+            ackSender.sendNow();
+        }
+    }
+    else if (publishData.qos == 2 && sender->getSession()->incomingQoS2MessageIdInTransit(_packet_id))
     {
         ackSender.setAckCode(ReasonCodes::PacketIdentifierInUse);
     }
@@ -1635,20 +2110,39 @@ void MqttPacket::handlePublish()
         if (publishData.qos == 2)
             sender->getSession()->addIncomingQoS2MessageId(_packet_id);
 
-        this->alteredByPlugin = authentication.alterPublish(this->publishData.client_id, this->publishData.topic, this->publishData.getSubtopics(),
-                                                            getPayloadView(), this->publishData.qos, this->publishData.retain, this->publishData.getUserProperties());
+        const uint8_t qos_org = this->publishData.qos;
+        const bool retain_org = this->publishData.retain;
+        const bool altered = authentication.alterPublish(
+            this->publishData.client_id, this->publishData.topic, this->publishData.getSubtopics(),
+            getPayloadView(), this->publishData.qos, this->publishData.retain, this->publishData.correlationData, this->publishData.responseTopic,
+            this->publishData.getUserProperties());
 
-        if (this->alteredByPlugin)
-        {
+        if (altered)
             this->publishData.resplitTopic();
-        }
 
-        if (authentication.aclCheck(this->publishData, getPayloadView()) == AuthResult::success)
+        if (retain_org != publishData.retain)
+            setRetain(publishData.retain);
+
+        // Don't look at 'retain', because a changed retain bit doesn't alter the byte layout of the original packet.
+        if (altered || qos_org != this->publishData.qos)
+            this->dontReuseBites = true;
+
+        const AuthResult authResult = authentication.aclCheck(this->publishData, getPayloadView());
+        if (authResult == AuthResult::success || authResult == AuthResult::success_without_setting_retained)
         {
-            if (publishData.retain && settings->retainedMessagesMode == RetainedMessagesMode::Enabled)
+            if (publishData.retain)
             {
-                publishData.payload = getPayloadCopy();
-                MainApp::getMainApp()->getSubscriptionStore()->setRetainedMessage(publishData, publishData.getSubtopics());
+                if (authResult == AuthResult::success && settings->retainedMessagesMode <= RetainedMessagesMode::EnabledWithoutPersistence)
+                {
+                    publishData.payload = getPayloadCopy();
+                    globals->subscriptionStore->trySetRetainedMessages(publishData, publishData.getSubtopics());
+                }
+                else if (settings->retainedMessagesMode == RetainedMessagesMode::Downgrade)
+                {
+                    publishData.retain = false;
+                    bites[0] &= 0b11111110;
+                    first_byte = bites[0];
+                }
             }
 
             if (!publishData.retain || settings->retainedMessagesMode <= RetainedMessagesMode::Downgrade)
@@ -1658,16 +2152,13 @@ void MqttPacket::handlePublish()
                 first_byte = bites[0];
 
                 PublishCopyFactory factory(this);
-
-                if (settings->sharedSubscriptionTargeting == SharedSubscriptionTargeting::SenderHash)
-                {
-                    const size_t senderHash = std::hash<std::string>()(sender->getClientId());
-                    factory.setSharedSubscriptionHashKey(senderHash);
-                }
-
                 ackSender.sendNow();
-                MainApp::getMainApp()->getSubscriptionStore()->queuePacketAtSubscribers(factory, sender->getClientId());
+                globals->subscriptionStore->queuePacketAtSubscribers(factory, sender->getClientId(), sender->getFmqClientGroupId());
             }
+        }
+        else if (authResult == AuthResult::success_but_drop_publish)
+        {
+            ackSender.sendNow();
         }
         else
         {
@@ -1679,6 +2170,8 @@ void MqttPacket::handlePublish()
     // Protection against using the altered packet id (because we change the incoming byte array for each subscriber).
     this->packet_id = 0;
     this->publishData.qos = 0;
+    if (publishData.qos > 0)
+        this->setPacketId(0);
 #endif
 }
 
@@ -1688,11 +2181,14 @@ void MqttPacket::parsePubAckData()
     this->publishData.qos = 1;
     this->packet_id = readTwoBytesToUInt16();
 
+    // TODO: if we ever parse the reason code and use it to make decisions, check for validity. But, as of yet,
+    // checking validity would just add overhead for no reason.
+
     if (this->packet_id == 0)
         throw ProtocolError("QoS packets must have packet ID > 0.", ReasonCodes::ProtocolError);
 }
 
-void MqttPacket::handlePubAck()
+void MqttPacket::handlePubAck(std::shared_ptr<Client> &sender)
 {
     parsePubAckData();
     sender->getSession()->clearQosMessage(packet_id, true);
@@ -1720,7 +2216,7 @@ PubRecData MqttPacket::parsePubRecData()
 /**
  * @brief MqttPacket::handlePubRec handles QoS 2 'publish received' packets. The publisher receives these.
  */
-void MqttPacket::handlePubRec()
+void MqttPacket::handlePubRec(std::shared_ptr<Client> &sender)
 {
     PubRecData data = parsePubRecData();
 
@@ -1744,7 +2240,7 @@ void MqttPacket::handlePubRec()
 void MqttPacket::parsePubRelData()
 {
     // MQTT-3.6.1-1, but why do we care, and only care for certain control packets?
-    if (first_byte & 0b1101)
+    if ((first_byte & 0b00001111) != 0b00000010)
         throw ProtocolError("PUBREL first byte LSB must be 0010.", ReasonCodes::MalformedPacket);
 
     setPosToDataStart();
@@ -1755,7 +2251,7 @@ void MqttPacket::parsePubRelData()
 /**
  * @brief MqttPacket::handlePubRel handles QoS 2 'publish release'. The publisher sends these.
  */
-void MqttPacket::handlePubRel()
+void MqttPacket::handlePubRel(std::shared_ptr<Client> &sender)
 {
     parsePubRelData();
 
@@ -1783,7 +2279,7 @@ void MqttPacket::parsePubComp()
 /**
  * @brief MqttPacket::handlePubComp handles QoS 2 'publish complete'. The publisher receives these.
  */
-void MqttPacket::handlePubComp()
+void MqttPacket::handlePubComp(std::shared_ptr<Client> &sender)
 {
     parsePubComp();
     sender->getSession()->removeOutgoingQoS2MessageId(packet_id);
@@ -1806,6 +2302,9 @@ SubAckData MqttPacket::parseSubAckData()
         const size_t proplen = decodeVariableByteIntAtPos();
         const size_t prop_end_at = pos + proplen;
 
+        std::array<uint8_t, 1> pcounts;
+        pcounts.fill(0);
+
         while (pos < prop_end_at)
         {
             const Mqtt5Properties prop = static_cast<Mqtt5Properties>(readUint8());
@@ -1813,11 +2312,19 @@ SubAckData MqttPacket::parseSubAckData()
             switch (prop)
             {
             case Mqtt5Properties::ReasonString:
+                if (pcounts[0]++ > 0)
+                    throw ProtocolError("Can't specify " + propertyToString(prop) + " more than once", ReasonCodes::ProtocolError);
+
                 result.reasonString = readBytesToString();
                 break;
             case Mqtt5Properties::UserProperty:
-                readUserProperty();
+            {
+                // We (ab)use the publishData for the user properties, because it's there.
+                std::string key = readBytesToString();
+                std::string val = readBytesToString();
+                this->publishData.addUserProperty(std::move(key), std::move(val));
                 break;
+            }
             default:
                 throw ProtocolError("Invalid property in suback.", ReasonCodes::ProtocolError);
             }
@@ -1894,7 +2401,8 @@ std::string MqttPacket::getPayloadCopy() const
 {
     assert(payloadStart > 0);
     assert(pos <= bites.size());
-    std::string payload(&bites[payloadStart], payloadLen);
+    FMQ_ENSURE(payloadStart + payloadLen <= bites.size());
+    std::string payload(std::addressof(bites[payloadStart]), payloadLen);
     return payload;
 }
 
@@ -1902,7 +2410,8 @@ std::string_view MqttPacket::getPayloadView() const
 {
     assert(payloadStart > 0);
     assert(pos <= bites.size());
-    std::string_view payload(&bites[payloadStart], payloadLen);
+    FMQ_ENSURE(payloadStart + payloadLen <= bites.size());
+    std::string_view payload(std::addressof(bites[payloadStart]), payloadLen);
     return payload;
 }
 
@@ -1959,27 +2468,9 @@ const std::vector<std::string> &MqttPacket::getSubtopics()
     return this->publishData.getSubtopics();
 }
 
-std::shared_ptr<Client> MqttPacket::getSender() const
-{
-    return sender;
-}
-
-void MqttPacket::setSender(const std::shared_ptr<Client> &value)
-{
-    sender = value;
-}
-
 bool MqttPacket::containsFixedHeader() const
 {
     return fixed_header_length > 0;
-}
-
-void MqttPacket::advancePos(size_t len)
-{
-    if (pos + len > bites.size())
-        throw ProtocolError("Exceeding packet size", ReasonCodes::MalformedPacket);
-
-    pos += len;
 }
 
 char *MqttPacket::readBytes(size_t length)
@@ -2036,18 +2527,11 @@ void MqttPacket::writeBytes(const char *b, size_t len)
     pos += len;
 }
 
-void MqttPacket::writeProperties(const std::shared_ptr<Mqtt5PropertyBuilder> &properties)
+void MqttPacket::writeProperties(Mqtt5PropertyBuilder &properties)
 {
-    if (!properties)
-        writeByte(0);
-    else
-    {
-        writeVariableByteInt(properties->getVarInt());
-        const std::vector<char> &b = properties->getGenericBytes();
-        writeBytes(b.data(), b.size());
-        const std::vector<char> &b2 = properties->getclientSpecificBytes();
-        writeBytes(b2.data(), b2.size());
-    }
+    writeVariableByteInt(properties.getVarInt());
+    const std::vector<char> &b = properties.getBytes();
+    writeBytes(b.data(), b.size());
 }
 
 void MqttPacket::writeVariableByteInt(const VariableByteInt &v)
@@ -2119,16 +2603,6 @@ size_t MqttPacket::decodeVariableByteIntAtPos()
     return value;
 }
 
-void MqttPacket::readUserProperty()
-{
-    this->publishData.constructPropertyBuilder();
-
-    std::string key = readBytesToString();
-    std::string value = readBytesToString();
-
-    this->publishData.propertyBuilder->writeUserProperty(std::move(key), std::move(value));
-}
-
 std::string MqttPacket::readBytesToString(bool validateUtf8, bool alsoCheckInvalidPublishChars)
 {
     const uint16_t len = readTwoBytesToUInt16();
@@ -2146,9 +2620,19 @@ std::string MqttPacket::readBytesToString(bool validateUtf8, bool alsoCheckInval
     return result;
 }
 
-std::vector<std::pair<std::string, std::string>> *MqttPacket::getUserProperties()
+std::vector<std::pair<std::string, std::string>> *MqttPacket::getUserProperties() const
 {
     return this->publishData.getUserProperties();
+}
+
+const std::optional<std::string> &MqttPacket::getCorrelationData() const
+{
+    return this->publishData.correlationData;
+}
+
+const std::optional<std::string> &MqttPacket::getResponseTopic() const
+{
+    return this->publishData.responseTopic;
 }
 
 bool MqttPacket::getRetain() const
@@ -2176,30 +2660,13 @@ const Publish &MqttPacket::getPublishData()
     return publishData;
 }
 
-bool MqttPacket::containsClientSpecificProperties() const
+bool MqttPacket::biteArrayCannotBeReused() const
 {
     assert(packetType == PacketType::PUBLISH);
     assert(this->externallyReceived);
+    assert(this->publishData.topicAlias == 0); // The topic alias should not be stored in the incoming publish.
 
-    if (protocolVersion <= ProtocolVersion::Mqtt311)
-        return false;
-
-    // TODO: for the on-line clients, even with expire info, we can just copy the same packet. So, that case can be excluded.
-    if (publishData.getHasExpireInfo() || this->hasTopicAlias)
-    {
-        return true;
-    }
-
-    return false;
-}
-
-/**
- * @brief MqttPacket::isAlteredByPlugin indicates the parsed data in PublishData no longer matches the byte array of the original incoming packet.
- * @return
- */
-bool MqttPacket::isAlteredByPlugin() const
-{
-    return this->alteredByPlugin;
+    return this->dontReuseBites;
 }
 
 void MqttPacket::readIntoBuf(CirBuf &buf) const
@@ -2207,12 +2674,9 @@ void MqttPacket::readIntoBuf(CirBuf &buf) const
     assert(packetType != PacketType::PUBLISH || (first_byte & 0b00000110) >> 1 == publishData.qos);
     assert(publishData.qos == 0 || packet_id > 0);
 
-    buf.ensureFreeSpace(getSizeIncludingNonPresentHeader());
-
     if (!containsFixedHeader())
     {
-        buf.headPtr()[0] = first_byte;
-        buf.advanceHead(1);
+        buf.write(first_byte);
         remainingLength.readIntoBuf(buf);
     }
     else
@@ -2220,18 +2684,21 @@ void MqttPacket::readIntoBuf(CirBuf &buf) const
         assert(bites.data()[0] == first_byte);
     }
 
-    buf.write(bites.data(), bites.size());
+    buf.writerange(bites.begin(), bites.end());
 }
 
 SubscriptionTuple::SubscriptionTuple(const std::string &topic, const std::vector<std::string> &subtopics, uint8_t qos, bool noLocal, bool retainAsPublished,
-                                     const std::string &shareName, const AuthResult authResult) :
+                                     const std::string &shareName, const AuthResult authResult, const uint32_t subscriptionIdentifier,
+                                     const RetainHandling retainHandling) :
     topic(topic),
     subtopics(subtopics),
     qos(qos),
     noLocal(noLocal),
     retainAsPublished(retainAsPublished),
     shareName(shareName),
-    authResult(authResult)
+    authResult(authResult),
+    subscriptionIdentifier(subscriptionIdentifier),
+    retainHandling(retainHandling)
 {
 
 }

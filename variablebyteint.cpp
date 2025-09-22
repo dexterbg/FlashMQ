@@ -14,10 +14,15 @@ See LICENSE for license details.
 #include <cstring>
 #include <stdexcept>
 
+VariableByteInt::VariableByteInt(uint32_t val)
+{
+    *this = val;
+}
+
 void VariableByteInt::readIntoBuf(CirBuf &buf) const
 {
     assert(len > 0);
-    buf.write(bytes, len);
+    buf.writerange(bytes.begin(), bytes.begin() + len);
 }
 
 VariableByteInt &VariableByteInt::operator=(uint32_t x)

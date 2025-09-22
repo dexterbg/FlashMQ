@@ -1,11 +1,45 @@
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+<html xmlns="http://www.w3.org/1999/xhtml" data-color-scheme="light" data-fallback-color-scheme="light" lang="en"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
 <title>flashmq (1) – A fast light-weight scalable MQTT server</title><style type="text/css" media="screen">
+        html[data-color-scheme=light] {
+          --bgcolor: #fff;
+          --pre-bgcolor: #ddd;
+          --pre-color: #000;
+          --main-color: #000;
+          --h1-color: #111;
+          --h2-color: #111;
+          --h3-color: #111;
+          --dt-color: #111;
+          --link-color: blue;
+          --vlink-color: purple;
+          --alink-color: red;
+          --hash-color: #aaa;
+          --hash-hover-color: #111;
+          --code-bgcolor: transparent;
+        }
+        html[data-color-scheme=dark] {
+          --bgcolor: #111;
+          --pre-bgcolor: #000;
+          --pre-color: lightgrey;
+          --main-color: lightgrey;
+          --h1-color: lightgrey;
+          --h2-color: lightgrey;
+          --h3-color: lightgrey;
+          --dt-color: lightgrey;
+          --link-color: lightblue;
+          --vlink-color: lightpink;
+          --alink-color: lightcoral;
+          --hash-color: grey;
+          --hash-hover-color: #fff;
+          --code-bgcolor: transparent;
+        }
         html {
           margin: 0;
           padding: 0;
           font-size: 18px;  /* Set rem */
           font-family: sans-serif;
+          background-color: var(--bgcolor);
+          color: var(--main-color);
         }
         body {
           padding: 1rem 2rem;
@@ -26,7 +60,7 @@
           line-height: 1.2em;
           font-size: 2rem;
           font-weight: bold;
-          color: #111;
+          color: var(--h1-color);
         }
         h1 code.manvolnum {
           font-size: 70%;
@@ -41,13 +75,13 @@
           line-height: 1.2em;
           font-size: .9rem;
           font-weight: 600;
-          color: #111;
+          color: var(--h2-color);
           text-transform: uppercase;
         }
         dt {
           margin-bottom: -.5rem;
           font-weight: bold;
-          color: #111;
+          color: var(--dt-color);
         }
         dt .replaceable {
           text-decoration: underline;
@@ -56,74 +90,264 @@
         dd {
           margin-bottom: 2em;
         }
+        a:link {
+          color: var(--link-color);
+        }
+        a:visited {
+          color: var(--vlink-color);
+        }
         a.hash-anchor {
           margin-left: .5em;
-          color: #aaa;
+          color: var(--hash-color);
           text-decoration: none;
           font-weight: normal;
         }
         a.hash-anchor:hover {
           text-decoration: underline;
-          color: #111;
+          color: var(--hash-hover-color);
         }
         code {
+          background-color: var(--code-bgcolor);
           font-family: monospace;
           font-weight: bold;
         }
         pre.monospaced, pre.cmdsynopsis {
-          background-color: #ddd;
-          font-family: monospace;
+          background-color: var(--pre-bgcolor);
           padding: 2em 2em;
+          color: var(--pre-color);
+          font-family: monospace;
         }
-      </style></head><body><article id="FlashMQ"><header><h1>flashmq<code class="manvolnum"> (1)</code></h1><h2 class="refpurpose">A fast light-weight scalable MQTT server</h2></header><section class="refsynopsisdiv"><header><h2>Synopsis</h2></header>
-    
-    <pre class="cmdsynopsis"><code class="command">flashmq</code> [-h | --help] [-v | --version] [-l | --license]
-     [-c | --config-file <code class="replaceable">config_file_path</code>] [-t | --test-config]</pre>
+
+        .color-scheme-switch {
+          position: fixed;
+          top: 0;
+          right: 0;
+
+          input {
+            display: none;
+          }
+          label {
+            margin: 0;
+            box-sizing: border-box;
+            display: inline-block;
+            position: relative;
+            height: 32px;
+            width: 32px;
+            font-size: 20px;
+            padding: 6px;
+            line-height: 20px;
+            cursor: pointer;
+            text-align: center;
+          }
+          input[value=""] + label {
+            background-color: transparent;
+            color: var(--main-color);
+          }
+          input[value=light] + label {
+            background-color: white;
+            color: black;
+          }
+          input[value=dark] + label {
+            background-color: black;
+            color: white;
+          }
+          input:checked + label::before {
+            content: '';
+            position: absolute;
+            bottom: -6px;
+            left: 12px;
+            width: 6px;
+            height: 6px;
+            border: 2px solid black;
+            border-radius: 50%;
+            background-color: white;
+          }
+        }
+      </style><style xmlns="http://docbook.org/ns/docbook" xmlns:dbk="http://docbook.org/ns/docbook" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:semver="https://semver.org/spec/v2.0.0.html" xmlns:fmq="http://www.flashmq.org/man/" type="text/css" media="screen">
+        html[data-color-scheme=light] {
+          --compatible-flashmq-version-color: #209020;
+          --incompatible-flashmq-version-color: crimson;
+          --flashmq-version-weight: bold;
+        }
+        html[data-color-scheme=dark] {
+          --compatible-flashmq-version-color: #5cdd5c;
+          --incompatible-flashmq-version-color: #fd5c5c;
+          --flashmq-version-weight: normal;
+        }
+
+        .flashmq_version_requirement {
+          float: right;
+          color: var(--main-color);
+          font-size: .9rem;
+          font-weight: var(--flashmq-version-weight);
+
+          &.compatible-with-selected-flashmq-version {
+            color: var(--compatible-flashmq-version-color);
+          }
+          &.incompatible-with-selected-flashmq-version {
+            color: var(--incompatible-flashmq-version-color);
+          }
+        }
+
+        #flashmq-version-nav {
+          position: sticky;
+          top: 0;
+        }
+
+        #select-flashmq-version {
+          float: right;
+          margin-top: 4px;
+          padding: 4px;
+          font-size: .8rem;
+        }
+      </style></head><body><nav class="color-scheme-switch" hidden="true"><input type="radio" id="color-scheme-browser-default" checked name="color-scheme" value=""></input><label for="color-scheme-browser-default" title="Follow browser default">A</label><input type="radio" id="color-scheme-light" name="color-scheme" value="light"></input><label for="color-scheme-light" title="Change to light theme">☀</label><input type="radio" id="color-scheme-dark" name="color-scheme" value="dark"></input><label for="color-scheme-dark" title="Change to dark theme">⏾</label></nav><script>
+      function setColorScheme(colorScheme) {
+        if (!colorScheme) {
+          localStorage.removeItem('colorScheme');
+        }
+        else {
+          localStorage.setItem('colorScheme', colorScheme);
+        }
+
+        document.querySelector('html').dataset.colorScheme = getColorScheme();
+      }
+
+      function getColorScheme() {
+        const localValue = localStorage.getItem('colorScheme');
+        if (localValue !== null) {
+          return localValue;
+        }
+
+        const browserValue = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        if (browserValue !== null) {
+          return browserValue;
+        }
+
+        return document.querySelector('html').dataset.fallbackColorScheme;
+      }
+
+      document.querySelectorAll('.color-scheme-switch').forEach(el => {
+        el.hidden = false;
+
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+          document.querySelector('html').dataset.colorScheme = getColorScheme();
+        });
+
+        el.querySelectorAll('input').forEach(input => {
+          if (input.checked) {
+            setColorScheme(input.value);
+          }
+          input.addEventListener('change', (event) => {
+            setColorScheme(event.target.value);
+          });
+        });
+      });
+      </script><article id="flashmq.1"><nav xmlns="http://docbook.org/ns/docbook" xmlns:dbk="http://docbook.org/ns/docbook" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:semver="https://semver.org/spec/v2.0.0.html" xmlns:fmq="http://www.flashmq.org/man/" id="flashmq-version-nav"><select id="select-flashmq-version"><option value="" selected>latest</option></select></nav><header><h1>flashmq<code class="manvolnum"> (1)</code></h1><h2 class="refpurpose">A fast light-weight scalable MQTT server</h2></header><section class="refsynopsisdiv"><header><h2>Synopsis</h2></header>
+    <pre class="cmdsynopsis"><code class="command">flashmq</code> [<a href="#config-file">-c</a> | <a href="#config-file">--config-file</a> <code class="replaceable">config_file_path</code>] [<a href="#test-config">-t</a> | <a href="#test-config">--test-config</a>] |
+     [<a href="#help">-h</a> | <a href="#help">--help</a>] |
+     [<a href="#version">-v</a> | <a href="#version">--version</a>] |
+     [<a href="#license">-l</a> | <a href="#license">--license</a>]</pre>
   </section><section class="refsect1">
     <header><h2>Description</h2></header>
     <p>
         FlashMQ is a MQTT 3.1, 3.1.1 and 5 broker designed to be light-weight and handle millions of clients and/or messages.
     </p>
-  </section><section class="refsect1">
-    <header><h2>Signals</h2></header>
+  </section><section class="refsect1" id="signals">
+    <header><h2>Signals<a class="hash-anchor" href="#signals">#</a></h2></header>
 
-    
-      <dt id="SIGHUP"><code class="option">SIGHUP</code><a class="hash-anchor" href="#SIGHUP">#</a></dt>
-      <dd>
-        <p>
-          Reload config file and reopen log files. Listeners are recreated. Bridge configuration is currently not subject to dynamic configuration change.
-        </p>
-      </dd>
-    
+    <dl>
+      
+        <dt id="SIGHUP"><code class="symbol">SIGHUP</code><a class="hash-anchor" href="#SIGHUP">#</a></dt>
+        <dd>
+          <p>
+            Reload config file and reopen log files. Listeners are recreated. Bridges are reconnected (when their config has changed), added or removed as necessary.
+          </p>
+        </dd>
+      
 
-    
-      <dt id="SIGUSR1"><code class="option">SIGUSR1</code><a class="hash-anchor" href="#SIGUSR1">#</a></dt>
-      <dd>
-        <p>
-          Reopen log files. Use this in log rotation.
-        </p>
-      </dd>
-    
+      
+        <dt id="SIGUSR1"><code class="symbol">SIGUSR1</code><a class="hash-anchor" href="#SIGUSR1">#</a></dt>
+        <dd>
+          <p>
+            Reopen log files. Use this in log rotation.
+          </p>
+        </dd>
+      
 
-    
-      <dt id="SIGUSR2"><code class="option">SIGUSR2</code><a class="hash-anchor" href="#SIGUSR2">#</a></dt>
-      <dd>
-        <p>
-          It has been observed that certain implementations of malloc have a high memory use while still having many free blocks. See for instance the libc mailing list discussion <a href="https://sourceware.org/pipermail/libc-help/2020-September/005457.html">Abnormal memory usage with glibc 2.31 related to thread cache and trimming strategy</a>. This can be exacerbated by continuous thread recreation, because of how "memory arenas" are managed. FlashMQ has a fixed number of threads, but that may not be true for loaded plugins. Sending a SIGUSR2 will cause FlashMQ to call 'malloc_trim(0)', possibly resulting in it giving memory back to the operating system.
-        </p>
-        <p>
-          The action is mostly pretty fast, but if not, the main loop will block during the operation, blocking the ability to accept new connections. The worker threads themselves will keep running and keep serving clients.
-        </p>
-        <p>
-          Use, or need, of this feature on a regular basis is questionable, but at least it can help in a pinch.
-        </p>
-      </dd>
-    
+      
+        <dt id="SIGUSR2"><code class="symbol">SIGUSR2</code><a class="hash-anchor" href="#SIGUSR2">#</a></dt>
+        <dd>
+          <p>
+            It has been observed that certain implementations of malloc have a high memory use while still having many free blocks. See for instance the libc mailing list discussion <a href="https://sourceware.org/pipermail/libc-help/2020-September/005457.html"><cite>Abnormal memory usage with glibc 2.31 related to thread cache and trimming strategy</cite></a>. This can be exacerbated by continuous thread recreation, because of how "memory arenas" are managed. FlashMQ has a fixed number of threads, but that may not be true for loaded plugins. Sending a <code class="symbol">SIGUSR2</code> will cause FlashMQ to call <code class="literal">malloc_trim(0)</code>, possibly resulting in it giving memory back to the operating system.
+          </p>
+          <p>
+            The action is mostly pretty fast, but if not, the main loop will block during the operation, blocking the ability to accept new connections. The worker threads themselves will keep running and keep serving clients.
+          </p>
+          <p>
+            Use, or need, of this feature on a regular basis is questionable, but at least it can help in a pinch.
+          </p>
+        </dd>
+      
+    </dl>
+  </section><section class="refsect1" id="args">
+    <header><h2>Command-line arguments<a class="hash-anchor" href="#args">#</a></h2></header>
 
+    <dl>
+      
+        <dt id="help"><code class="option">--help</code> | <code class="option">-h</code><a class="hash-anchor" href="#help">#</a></dt>
+        <dd>
+          <p>
+            Print help with synopsis.
+          </p>
+        </dd>
+      
+
+      
+        <dt id="version"><code class="option">--version</code> | <code class="option">-v</code><a class="hash-anchor" href="#version">#</a></dt>
+        <dd>
+          <p>
+            Print FlashMQ version details.
+          </p>
+        </dd>
+      
+
+      
+        <dt id="license"><code class="option">--license</code> | <code class="option">-l</code><a class="hash-anchor" href="#license">#</a></dt>
+        <dd>
+          <p>
+            Print FlashMQ license.
+          </p>
+        </dd>
+      
+
+      
+        <dt id="config-file"><code class="option">--config-file</code> | <code class="option">-c</code> <code class="replaceable">config_file_path</code><a class="hash-anchor" href="#config-file">#</a></dt>
+        <dd>
+          <p>
+            <code class="command">flashmq</code> will read the config file from the given <code class="replaceable">config_file_path</code>.
+          </p>
+          <p>
+            Without this option, the default  <code class="replaceable">config_file_path</code> is <code class="filename">/etc/flashmq/flashmq.conf</code>.
+          </p>
+          <p>
+            See the <a href="https://www.flashmq.org/man/flashmq.conf.5"><cite class="citerefentry"><span class="refentrytitle">flashmq.conf</span><span class="manvolnum">(5)</span></cite></a> manual page for the format of this file.
+          </p>
+        </dd>
+      
+
+      
+        <dt id="test-config"><code class="option">--test-config</code> | <code class="option">-t</code><a class="hash-anchor" href="#test-config">#</a></dt>
+        <dd>
+          <p>
+            Test the configuration, without starting the daemon.
+          </p>
+        </dd>
+      
+    </dl>
   </section><section class="refsect1">
     <header><h2>Author</h2></header>
     <p>
-        Wiebe Cazemier <a href="mailto:contact@flashmq.org">contact@flashmq.org</a>.
+      Wiebe Cazemier <a href="mailto:contact@flashmq.org">contact@flashmq.org</a>.
     </p>
   </section><section class="refsect1">
     <header><h2>See also</h2></header>
@@ -131,11 +355,97 @@
     <p>
       <span class="simplelist inline">
         <span class="member">
-          <cite class="citerefentry"><span class="refentrytitle">flashmq.conf</span><span class="manvolnum">(5)</span></cite>
+          <a href="https://www.flashmq.org/man/flashmq.conf.5"><cite class="citerefentry"><span class="refentrytitle">flashmq.conf</span><span class="manvolnum">(5)</span></cite></a>
         </span>
         <span class="member-sep">, </span><span class="member">
-          <a href="https://www.flashmq.org/">www.flashmq.org</a>
+          <a href="https://www.flashmq.org/">https://www.flashmq.org/</a>
         </span>
       </span>
     </p>
-  </section></article></body></html>
+  </section><section class="refsect1" id="colophon" lang="en">
+  <header><h2>Colophon<a class="hash-anchor" href="#colophon">#</a></h2></header>
+
+  <p>
+    The sources for the FlashMQ manual pages are maintained in <a href="https://tdg.docbook.org/tdg/5.2/">DocBook 5.2</a> XML files.  The transformation to the multiple destination file formats is done using a bunch of XSLT 1.0 sheets, contributed to this project by Rowan van der Molen.
+  </p>
+  
+</section></article><script xmlns="http://docbook.org/ns/docbook" xmlns:dbk="http://docbook.org/ns/docbook" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:semver="https://semver.org/spec/v2.0.0.html" xmlns:fmq="http://www.flashmq.org/man/">
+function parseSemver(semver) {
+  const re = /^(?<major>0|[1-9]\d*)\.(?<minor>0|[1-9]\d*)\.(?<patch>0|[1-9]\d*)(?:-(?<prerelease>(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+(?<buildmetadata>[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+  const { major, minor, patch, prerelease, buildmetadata } = re.exec(semver).groups;
+  return {
+    major: parseInt(major),
+    minor: parseInt(minor),
+    patch: parseInt(patch),
+    prerelease: prerelease,
+    buildmetadata: buildmetadata,
+  };
+}
+
+function compareSemver(a, b) {
+  const a_obj = parseSemver(a);
+  const b_obj = parseSemver(b);
+
+  if (a_obj.major < b_obj.major) return -1;
+  if (a_obj.major > b_obj.major) return 1;
+  if (a_obj.minor < b_obj.minor) return -1;
+  if (a_obj.minor > b_obj.minor) return 1;
+  if (a_obj.patch < b_obj.patch) return -1;
+  if (a_obj.patch > b_obj.patch) return 1;
+  if (a_obj.prerelease !== null && b_obj.prerelease === null) return -1;
+  if (a_obj.prerelease === null && b_obj.prerelease !== null) return 1;
+  // NOTE: prereleases are not taken into account and probably will never need to, because, though Wiebe
+  //       may start to do prereleases, new options and option values will then almost certainly be bound
+  //       to the main (major + minor + patch) version to which the prerelease identifiers are appended.
+
+  return 0;
+}
+
+function applySelectedFlashmqVersion(selectElement) {
+  console.assert(selectElement instanceof HTMLSelectElement);
+
+  const selectedVersion = selectElement.selectedOptions[0].value;
+
+  for (const el of document.querySelectorAll('[data-since-flashmq-version]')) {
+    const contentAppliesSinceVersion = el.dataset.sinceFlashmqVersion;
+    if (selectedVersion !== '' && compareSemver(contentAppliesSinceVersion, selectedVersion) > 0) {
+      el.classList.add('incompatible-with-selected-flashmq-version');
+      el.classList.remove('compatible-with-selected-flashmq-version');
+    }
+    else {
+      el.classList.add('compatible-with-selected-flashmq-version');
+      el.classList.remove('incompatible-with-selected-flashmq-version');
+    }
+  }
+
+  const url = new URL(window.location.href);
+  const searchParams = new URLSearchParams(url.search);
+  if (selectedVersion === '') {
+    searchParams.delete('v');
+  }
+  else {
+    searchParams.set('v', selectedVersion);
+  }
+  url.search = searchParams.toString();
+  history.pushState({}, '', url);
+}
+
+const selectFlashmqVersionElement = document.getElementById('select-flashmq-version');
+selectFlashmqVersionElement.addEventListener('change', (e) => {
+  applySelectedFlashmqVersion(e.target);
+});
+
+const url = new URL(window.location.href);
+if (url.search) {
+  if (url.searchParams.has('v')) {
+    const versionFromUrl = url.searchParams.get('v');
+    for (const opt of selectFlashmqVersionElement.options) {
+      if (opt.value === versionFromUrl) {
+        opt.selected = true;
+      }
+    }
+  }
+}
+
+applySelectedFlashmqVersion(selectFlashmqVersionElement);
+    </script></body></html>

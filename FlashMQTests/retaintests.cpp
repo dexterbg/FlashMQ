@@ -39,23 +39,31 @@ void MainTests::test_retained()
 
             receiver.waitForMessageCount(1);
 
-            MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
+            {
+                auto ro = receiver.receivedObjects.lock();
 
-            MqttPacket &msg = receiver.receivedPublishes.front();
-            QCOMPARE(msg.getPayloadCopy(), payload);
-            QCOMPARE(msg.getTopic(), topic);
-            QVERIFY(msg.getRetain());
+                MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
 
-            receiver.clearReceivedLists();
+                MqttPacket &msg = ro->receivedPublishes.front();
+                QCOMPARE(msg.getPayloadCopy(), payload);
+                QCOMPARE(msg.getTopic(), topic);
+                QVERIFY(msg.getRetain());
+
+                ro->clear();
+            }
 
             sender.publish(pub1);
             receiver.waitForMessageCount(1);
 
-            QVERIFY2(receiver.receivedPublishes.size() == 1, "There must be one message in the received list");
-            MqttPacket &msg2 = receiver.receivedPublishes.front();
-            QCOMPARE(msg2.getPayloadCopy(), payload);
-            QCOMPARE(msg2.getTopic(), topic);
-            QVERIFY2(!msg2.getRetain(), "Getting a retained message while already being subscribed must be marked as normal, not retain.");
+            {
+                auto ro = receiver.receivedObjects.lock();
+
+                QVERIFY2(ro->receivedPublishes.size() == 1, "There must be one message in the received list");
+                MqttPacket &msg2 = ro->receivedPublishes.front();
+                QCOMPARE(msg2.getPayloadCopy(), payload);
+                QCOMPARE(msg2.getTopic(), topic);
+                QVERIFY2(!msg2.getRetain(), "Getting a retained message while already being subscribed must be marked as normal, not retain.");
+            }
         }
     }
 }
@@ -78,32 +86,51 @@ void MainTests::test_retained_double_set()
     {
         Publish pub("one", "dummy node creator", 0);
         pub.retain = true;
+        pub.qos = 1;
         sender.publish(pub);
     }
 
     Publish pub1(topic, "nobody sees this", 0);
     pub1.retain = true;
+    pub1.qos = 1;
     sender.publish(pub1);
 
     pub1.payload = "We are setting twice";
     sender.publish(pub1);
 
+    {
+        // Confirm the retained messages are present.
+        FlashMQTestClient c;
+        c.start();
+        c.connectClient(ProtocolVersion::Mqtt5);
+        c.subscribe("one/#", 0);
+        c.waitForMessageCount(2);
+    }
+
     receiver.connectClient(ProtocolVersion::Mqtt5);
-    receiver.subscribe("#", 0);
+    receiver.subscribe("one/#", 0);
 
     receiver.waitForMessageCount(2);
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 2);
+    MYCASTCOMPARE(receiver.receivedObjects.lock()->receivedPublishes.size(), 2);
 
-    MqttPacket &msg = *std::find_if(receiver.receivedPublishes.begin(), receiver.receivedPublishes.end(), [](const MqttPacket &p) {return p.getTopic() == "one";});
-    QCOMPARE(msg.getPayloadCopy(), "dummy node creator");
-    QCOMPARE(msg.getTopic(), "one");
-    QVERIFY(msg.getRetain());
+    {
+        auto ro = receiver.receivedObjects.lock();
+        auto msg = std::find_if(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [](const MqttPacket &p) {return p.getTopic() == "one";});
+        FMQ_VERIFY(msg != ro->receivedPublishes.end());
+        QCOMPARE(msg->getPayloadCopy(), "dummy node creator");
+        QCOMPARE(msg->getTopic(), "one");
+        QVERIFY(msg->getRetain());
+    }
 
-    MqttPacket &msg2 = *std::find_if(receiver.receivedPublishes.begin(), receiver.receivedPublishes.end(), [&](const MqttPacket &p) {return p.getTopic() == topic;});
-    QCOMPARE(msg2.getPayloadCopy(), "We are setting twice");
-    QCOMPARE(msg2.getTopic(), topic);
-    QVERIFY(msg2.getRetain());
+    {
+        auto ro = receiver.receivedObjects.lock();
+        auto msg2 = std::find_if(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [&](const MqttPacket &p) {return p.getTopic() == topic;});
+        FMQ_VERIFY(msg2 != ro->receivedPublishes.end());
+        QCOMPARE(msg2->getPayloadCopy(), "We are setting twice");
+        QCOMPARE(msg2->getTopic(), topic);
+        QVERIFY(msg2->getRetain());
+    }
 }
 
 /**
@@ -153,7 +180,11 @@ void MainTests::test_retained_mode_drop()
             usleep(250000);
 
             receiver.waitForMessageCount(0);
-            QVERIFY2(receiver.receivedPublishes.empty(), "In drop mode, retained publishes should be stored as retained messages.");
+
+            {
+                auto ro = receiver.receivedObjects.lock();
+                QVERIFY2(ro->receivedPublishes.empty(), "In drop mode, retained publishes should be stored as retained messages.");
+            }
 
             receiver.clearReceivedLists();
 
@@ -162,7 +193,10 @@ void MainTests::test_retained_mode_drop()
             usleep(250000);
             receiver.waitForMessageCount(0);
 
-            QVERIFY(receiver.receivedPublishes.empty());
+            {
+                auto ro = receiver.receivedObjects.lock();
+                QVERIFY(ro->receivedPublishes.empty());
+            }
         }
     }
 }
@@ -209,25 +243,89 @@ void MainTests::test_retained_mode_downgrade()
 
             receiver.connectClient(receiverVersion);
             receiver.subscribe("dummy", 0);
-            receiver.subscribe(topic, 0);
+            receiver.subscribe(topic, 0, false, true);
 
             usleep(250000);
 
             receiver.waitForMessageCount(0);
-            QVERIFY2(receiver.receivedPublishes.empty(), "In downgrade mode, retained publishes should be stored as retained messages.");
+
+            {
+                auto ro = receiver.receivedObjects.lock();
+                QVERIFY2(ro->receivedPublishes.empty(), "In downgrade mode, retained publishes should not be stored as retained messages.");
+            }
 
             receiver.clearReceivedLists();
 
             sender.publish(pub1);
             receiver.waitForMessageCount(1);
 
-            MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
-            MqttPacket &msg2 = receiver.receivedPublishes.front();
-            QCOMPARE(msg2.getPayloadCopy(), payload);
-            QCOMPARE(msg2.getTopic(), topic);
-            QVERIFY2(!msg2.getRetain(), "Getting a retained message while already being subscribed must be marked as normal, not retain.");
+            {
+                auto ro = receiver.receivedObjects.lock();
+                MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+                MqttPacket &msg2 = ro->receivedPublishes.front();
+                QCOMPARE(msg2.getPayloadCopy(), payload);
+                QCOMPARE(msg2.getTopic(), topic);
+                QVERIFY2(!msg2.getRetain(), "Getting a retained message while already being subscribed must be marked as normal, not retain.");
+            }
         }
     }
+}
+
+/**
+ * @brief Tests 'enabled_without_retaining', which relays the message with the 'retain' flag set, but does not retain.
+ */
+void MainTests::test_retained_mode_no_retain()
+{
+    ConfFileTemp confFile;
+    confFile.writeLine("allow_anonymous yes");
+    confFile.writeLine("retained_messages_mode enabled_without_retaining");
+    confFile.closeFile();
+
+    std::vector<std::string> args {"--config-file", confFile.getFilePath()};
+
+    cleanup();
+    init(args);
+
+    FlashMQTestClient sender;
+    FlashMQTestClient receiver;
+
+    sender.start();
+    receiver.start();
+
+    const std::string payload = "We are testing";
+    const std::string topic = "retaintopic/foo/bar";
+
+    sender.connectClient(ProtocolVersion::Mqtt5);
+
+    receiver.connectClient(ProtocolVersion::Mqtt5);
+    receiver.subscribe(topic, 0, false, true);
+
+    Publish pub1(topic, payload, 0);
+    pub1.retain = true;
+    sender.publish(pub1);
+
+    receiver.waitForMessageCount(1);
+
+    {
+        auto ro = receiver.receivedObjects.lock();
+
+        QVERIFY(ro->receivedPublishes.size() == 1);
+
+        MqttPacket &msg = ro->receivedPublishes.front();
+        QCOMPARE(msg.getPayloadCopy(), payload);
+        QCOMPARE(msg.getTopic(), topic);
+        QVERIFY2(msg.getRetain(), "We were supposed to have seen the retain flag, because 'retain as published' was on.");
+    }
+
+    FlashMQTestClient late_receiver;
+    late_receiver.start();
+    late_receiver.connectClient(ProtocolVersion::Mqtt5);
+    late_receiver.subscribe("#", 0);
+
+    usleep(250000);
+
+    receiver.waitForMessageCount(0);
+    QVERIFY2(late_receiver.receivedObjects.lock()->receivedPublishes.empty(), "In enabled_without_retaining mode, retained publishes should not be stored as retained messages.");
 }
 
 void MainTests::test_retained_changed()
@@ -240,6 +338,7 @@ void MainTests::test_retained_changed()
 
     Publish p(topic, "We are testing", 0);
     p.retain = true;
+    p.qos = 1;
     sender.publish(p);
 
     p.payload = "Changed payload";
@@ -252,9 +351,11 @@ void MainTests::test_retained_changed()
 
     receiver.waitForMessageCount(1);
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
+    auto ro = receiver.receivedObjects.lock();
 
-    MqttPacket &pack = receiver.receivedPublishes.front();
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+
+    MqttPacket &pack = ro->receivedPublishes.front();
     QCOMPARE(pack.getPayloadCopy(), p.payload);
     QVERIFY(pack.getRetain());
 }
@@ -272,7 +373,7 @@ void MainTests::test_retained_removed()
 
     sender.connectClient(ProtocolVersion::Mqtt311);
 
-    Publish pub1(topic, payload, 0);
+    Publish pub1(topic, payload, 1);
     pub1.retain = true;
     sender.publish(pub1);
 
@@ -285,7 +386,8 @@ void MainTests::test_retained_removed()
     usleep(100000);
     receiver.waitForMessageCount(0);
 
-    QVERIFY2(receiver.receivedPublishes.empty(), "We erased the retained message. We shouldn't have received any.");
+    auto ro = receiver.receivedObjects.lock();
+    QVERIFY2(ro->receivedPublishes.empty(), "We erased the retained message. We shouldn't have received any.");
 }
 
 /**
@@ -324,11 +426,13 @@ void MainTests::test_retained_tree()
 
     receiver.waitForMessageCount(3);
 
-    QCOMPARE(receiver.receivedPublishes.size(), topics.size());
+    auto ro = receiver.receivedObjects.lock();
+
+    QCOMPARE(ro->receivedPublishes.size(), topics.size());
 
     for (const std::string &s : topics)
     {
-        bool r = std::any_of(receiver.receivedPublishes.begin(), receiver.receivedPublishes.end(), [&](MqttPacket &pack)
+        bool r = std::any_of(ro->receivedPublishes.begin(), ro->receivedPublishes.end(), [&](MqttPacket &pack)
         {
             return pack.getTopic() == s && pack.getPayloadCopy() == payload;
         });
@@ -382,7 +486,8 @@ void MainTests::test_retained_global_expire()
             usleep(500000);
             receiver.waitForMessageCount(0);
 
-            MYCASTCOMPARE(receiver.receivedPublishes.size(), 0);
+            auto ro = receiver.receivedObjects.lock();
+            MYCASTCOMPARE(ro->receivedPublishes.size(), 0);
         }
     }
 }
@@ -426,9 +531,11 @@ void MainTests::test_retained_per_message_expire()
     usleep(500000);
     receiver.waitForMessageCount(1);
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
+    auto ro = receiver.receivedObjects.lock();
 
-    MqttPacket &msg = receiver.receivedPublishes.front();
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+
+    MqttPacket &msg = ro->receivedPublishes.front();
     QCOMPARE(msg.getPayloadCopy(), "We are testing");
     QCOMPARE(msg.getTopic(), "retaintopic/1");
     QVERIFY(msg.getRetain());
@@ -436,7 +543,7 @@ void MainTests::test_retained_per_message_expire()
 
 void MainTests::test_retained_tree_purging()
 {
-    std::shared_ptr<SubscriptionStore> store = mainApp->getStore();
+    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
 
     int toDeleteCount = 0;
 
@@ -466,16 +573,16 @@ void MainTests::test_retained_tree_purging()
         store->setRetainedMessage(pubStray, subtopics);
     }
 
-    usleep(2000000);
+    const int beforeCount = store->getAllRetainedMessages().size();
 
-    const int beforeCount = store->getRetainedMessageCount();
+    usleep(2000000);
 
     store->expireRetainedMessages();
 
     std::vector<RetainedMessage> list;
     const std::chrono::time_point<std::chrono::steady_clock> limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
     std::deque<std::weak_ptr<RetainedMessageNode>> deferred;
-    store->getRetainedMessages(store->retainedMessagesRoot.get(), list, limit, deferred);
+    store->getRetainedMessages(store->retainedMessagesRoot.get(), list, limit, 100000, deferred);
 
     QVERIFY(deferred.empty());
 
@@ -487,7 +594,7 @@ void MainTests::test_retained_tree_purging()
         return rm.publish.payload == "willnotexpire";
     }));
 
-    MYCASTCOMPARE(store->getRetainedMessageCount(), beforeCount - toDeleteCount);
+    MYCASTCOMPARE(store->getAllRetainedMessages().size(), beforeCount - toDeleteCount);
 }
 
 void MainTests::testRetainAsPublished()
@@ -528,10 +635,9 @@ void MainTests::testRetainAsPublished()
         QVERIFY2(false, ex.what());
     }
 
-    MYCASTCOMPARE(client.receivedPublishes.size(), 1);
-
-    const MqttPacket &first = client.receivedPublishes.front();
-
+    auto ro = client.receivedObjects.lock();
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+    const MqttPacket &first = ro->receivedPublishes.front();
     QVERIFY(first.getRetain());
 }
 
@@ -563,10 +669,9 @@ void MainTests::testRetainAsPublishedNegative()
         QVERIFY2(false, ex.what());
     }
 
-    MYCASTCOMPARE(client.receivedPublishes.size(), 1);
-
-    const MqttPacket &first = client.receivedPublishes.front();
-
+    auto ro = client.receivedObjects.lock();
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+    const MqttPacket &first = ro->receivedPublishes.front();
     QVERIFY(!first.getRetain());
 }
 
@@ -603,9 +708,11 @@ void MainTests::testRetainedParentOfWildcard()
         QVERIFY2(false, "Exception happened. Likely waited for retained messages, but none received.");
     }
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
+    auto ro = receiver.receivedObjects.lock();
 
-    MqttPacket &msg = receiver.receivedPublishes.front();
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+
+    MqttPacket &msg = ro->receivedPublishes.front();
     QCOMPARE(msg.getPayloadCopy(), payload);
     QCOMPARE(msg.getTopic(), publish_topic);
     QVERIFY(msg.getRetain());
@@ -645,9 +752,11 @@ void MainTests::testRetainedWildcard()
         QVERIFY2(false, "Exception happened. Likely waited for retained messages, but none received.");
     }
 
-    MYCASTCOMPARE(receiver.receivedPublishes.size(), 1);
+    auto ro = receiver.receivedObjects.lock();
 
-    MqttPacket &msg = receiver.receivedPublishes.front();
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+
+    MqttPacket &msg = ro->receivedPublishes.front();
     QCOMPARE(msg.getPayloadCopy(), payload);
     QCOMPARE(msg.getTopic(), publish_topic);
     QVERIFY(msg.getRetain());
@@ -704,8 +813,70 @@ void MainTests::testRetainedAclReadCheck()
         QVERIFY2(false, ex.what());
     }
 
-    MYCASTCOMPARE(client.receivedPublishes.size(), 1);
-    MYCASTCOMPARE(client2.receivedPublishes.size(), 1);
+    auto ro = client.receivedObjects.lock();
+    auto ro2 = client2.receivedObjects.lock();
+
+    MYCASTCOMPARE(ro->receivedPublishes.size(), 1);
+    MYCASTCOMPARE(ro2->receivedPublishes.size(), 1);
+}
+
+void MainTests::testRetainHandlingDontGiveRetain()
+{
+    FlashMQTestClient sender;
+    FlashMQTestClient receiver;
+
+    sender.start();
+    receiver.start();
+
+    const std::string payload = "retained payload";
+    const std::string topic = "retaintopic/one/two/three";
+
+    sender.connectClient(ProtocolVersion::Mqtt5);
+
+    Publish pub1(topic, payload, 0);
+    pub1.retain = true;
+    sender.publish(pub1);
+
+    receiver.connectClient(ProtocolVersion::Mqtt5, true, 0);
+    receiver.subscribe(topic, 0, false, false, 0, RetainHandling::DoNotSendRetainedMessages);
+
+    usleep(250000);
+    auto ro = receiver.receivedObjects.lock();
+    QVERIFY(ro->receivedPublishes.empty());
+}
+
+void MainTests::testRetainHandlingDontGiveRetainOnExistingSubscription()
+{
+    FlashMQTestClient sender;
+    FlashMQTestClient receiver;
+
+    sender.start();
+    receiver.start();
+
+    const std::string payload = "retained payload";
+    const std::string topic = "retaintopic/one/two/three";
+
+    sender.connectClient(ProtocolVersion::Mqtt5);
+
+    Publish pub1(topic, payload, 0);
+    pub1.retain = true;
+    sender.publish(pub1);
+
+    {
+        receiver.connectClient(ProtocolVersion::Mqtt5, true, 0);
+        receiver.subscribe(topic, 0, false, false, 0, RetainHandling::SendRetainedMessagesAtNewSubscribeOnly);
+        receiver.waitForMessageCount(1);
+        auto ro = receiver.receivedObjects.lock();
+        QVERIFY(ro->receivedPublishes.size() == 1);
+    }
+
+    receiver.clearReceivedLists();
+
+    receiver.subscribe(topic, 1, false, false, 0, RetainHandling::SendRetainedMessagesAtNewSubscribeOnly);
+
+    usleep(250000);
+    auto ro = receiver.receivedObjects.lock();
+    QVERIFY(ro->receivedPublishes.empty());
 }
 
 

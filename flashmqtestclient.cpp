@@ -19,16 +19,21 @@ See LICENSE for license details.
 #include "utils.h"
 #include "client.h"
 #include "threaddata.h"
+#include "threadglobals.h"
 
 #define TEST_CLIENT_MAX_EVENTS 25
 
 int FlashMQTestClient::clientCount = 0;
 
-FlashMQTestClient::FlashMQTestClient() :
-    testServerWorkerThreadData(std::make_shared<ThreadData>(0, settings, pluginLoader)),
-    dummyThreadData(std::make_shared<ThreadData>(666, settings, pluginLoader))
+void FlashMQTestClient::ReceivedObjects::clear()
 {
+    receivedPackets.clear();
+    receivedPublishes.clear();
+}
 
+FlashMQTestClient::FlashMQTestClient() :
+    testServerWorkerThreadData(0, settings, pluginLoader)
+{
 }
 
 /**
@@ -50,13 +55,9 @@ void FlashMQTestClient::waitForCondition(std::function<bool()> f, int timeout)
     {
         usleep(10000);
 
-        std::lock_guard<std::mutex> locker(receivedListMutex);
-
         if (f())
             break;
     }
-
-    std::lock_guard<std::mutex> locker(receivedListMutex);
 
     if (!f())
     {
@@ -66,9 +67,8 @@ void FlashMQTestClient::waitForCondition(std::function<bool()> f, int timeout)
 
 void FlashMQTestClient::clearReceivedLists()
 {
-    std::lock_guard<std::mutex> locker(receivedListMutex);
-    receivedPackets.clear();
-    receivedPublishes.clear();
+    auto received_objects_locked = receivedObjects.lock();
+    received_objects_locked->clear();
 }
 
 void FlashMQTestClient::setWill(std::shared_ptr<WillPublish> &will)
@@ -78,28 +78,30 @@ void FlashMQTestClient::setWill(std::shared_ptr<WillPublish> &will)
 
 void FlashMQTestClient::disconnect(ReasonCodes reason)
 {
-    client->setReadyForDisconnect();
-    Disconnect d(this->client->getProtocolVersion(), reason);
+    std::shared_ptr<Client> client = client_weak.lock();
+
+    client->setDisconnectStage(DisconnectStage::SendPendingAppData);
+    Disconnect d(client->getProtocolVersion(), reason);
     client->writeMqttPacket(d);
 }
 
 void FlashMQTestClient::start()
 {
-    testServerWorkerThreadData->start(&do_thread_work);
+    testServerWorkerThreadData.start();
 }
 
-void FlashMQTestClient::connectClient(ProtocolVersion protocolVersion, int port)
+void FlashMQTestClient::connectClient(ProtocolVersion protocolVersion, int port, bool _waitForConnack)
 {
-    connectClient(protocolVersion, true, 0, [](Connect&){}, port);
+    connectClient(protocolVersion, true, 0, [](Connect&){}, port, _waitForConnack);
 }
 
-void FlashMQTestClient::connectClient(ProtocolVersion protocolVersion, bool clean_start, uint32_t session_expiry_interval, int port)
+void FlashMQTestClient::connectClient(ProtocolVersion protocolVersion, bool clean_start, uint32_t session_expiry_interval, int port, bool _waitForConnack)
 {
-    connectClient(protocolVersion, clean_start, session_expiry_interval, [](Connect&){}, port);
+    connectClient(protocolVersion, clean_start, session_expiry_interval, [](Connect&){}, port, _waitForConnack);
 }
 
 void FlashMQTestClient::connectClient(ProtocolVersion protocolVersion, bool clean_start, uint32_t session_expiry_interval,
-                                      std::function<void(Connect&)> manipulateConnect, int port)
+                                      std::function<void(Connect&)> manipulateConnect, int port, bool _waitForConnack)
 {
     int sockfd = check<std::runtime_error>(socket(AF_INET, SOCK_STREAM, 0));
 
@@ -124,68 +126,81 @@ void FlashMQTestClient::connectClient(ProtocolVersion protocolVersion, bool clea
 
     const std::string clientid = formatString("testclient_%d", clientCount++);
 
-    this->client = std::make_shared<Client>(sockfd, testServerWorkerThreadData, nullptr, false, false, reinterpret_cast<struct sockaddr*>(&servaddr), settings);
-    this->client->setClientProperties(protocolVersion, clientid, "user", false, 60);
+    std::shared_ptr<Client> client = std::make_shared<Client>(
+        ClientType::Normal, sockfd, testServerWorkerThreadData.getThreadData(), FmqSsl(), ConnectionProtocol::Mqtt, false, reinterpret_cast<struct sockaddr*>(&servaddr), settings);
+    this->client_weak = client;
+    client->setClientProperties(protocolVersion, clientid, {}, "user", false, 60);
 
     {
-        // Hack to make it work with the rvalue argument. Because our test client retains ownership of 'client', we can get away
-        // with this. See git what caused this change.
-        std::shared_ptr<Client> dummyToMoveFrom = this->client;
+        // Hack to make it work with the rvalue argument whilest not voiding our own client.
+        std::shared_ptr<Client> dummyToMoveFrom = client;
         testServerWorkerThreadData->giveClient(std::move(dummyToMoveFrom));
     }
 
     // This gets called in the test client's worker thread, but the STL container's minimal thread safety should be enough: only list manipulation is
     // mutexed, elements within are not.
-    client->onPacketReceived = [&](MqttPacket &pack)
+    client->onPacketReceived = [this](MqttPacket &pack)
     {
-        std::lock_guard<std::mutex> locker(receivedListMutex);
+        std::shared_ptr<Client> client = this->client_weak.lock();
 
         if (pack.packetType == PacketType::PUBLISH)
         {
-            pack.parsePublishData();
+            pack.parsePublishData(client);
+
+            auto received_objects_locked = receivedObjects.lock();
 
             MqttPacket copyPacket = pack;
-            this->receivedPublishes.push_back(copyPacket);
+            received_objects_locked->receivedPublishes.push_back(copyPacket);
 
-            if (pack.getPublishData().qos > 0)
+            if (pack.getPublishData().qos == 1)
             {
-                PubResponse pubAck(this->client->getProtocolVersion(), PacketType::PUBACK, ReasonCodes::Success, pack.getPacketId());
-                this->client->writeMqttPacketAndBlameThisClient(pubAck);
+                PubResponse pubAck(client->getProtocolVersion(), PacketType::PUBACK, ReasonCodes::Success, pack.getPacketId());
+                client->writeMqttPacketAndBlameThisClient(pubAck);
+            }
+            else if (pack.getPublishData().qos == 2)
+            {
+                PubResponse pubAck(client->getProtocolVersion(), PacketType::PUBREC, ReasonCodes::Success, pack.getPacketId());
+                client->writeMqttPacketAndBlameThisClient(pubAck);
             }
         }
         else if (pack.packetType == PacketType::PUBREL)
         {
             pack.parsePubRelData();
-            PubResponse pubComp(this->client->getProtocolVersion(), PacketType::PUBCOMP, ReasonCodes::Success, pack.getPacketId());
-            this->client->writeMqttPacketAndBlameThisClient(pubComp);
+            PubResponse pubComp(client->getProtocolVersion(), PacketType::PUBCOMP, ReasonCodes::Success, pack.getPacketId());
+            client->writeMqttPacketAndBlameThisClient(pubComp);
         }
         else if (pack.packetType == PacketType::PUBREC)
         {
             pack.parsePubRecData();
-            PubResponse pubRel(this->client->getProtocolVersion(), PacketType::PUBREL, ReasonCodes::Success, pack.getPacketId());
-            this->client->writeMqttPacketAndBlameThisClient(pubRel);
+            PubResponse pubRel(client->getProtocolVersion(), PacketType::PUBREL, ReasonCodes::Success, pack.getPacketId());
+            client->writeMqttPacketAndBlameThisClient(pubRel);
         }
 
-        this->receivedPackets.push_back(std::move(pack));
+        auto received_objects_locked = receivedObjects.lock();
+        received_objects_locked->receivedPackets.push_back(std::move(pack));
     };
 
     Connect connect(protocolVersion, client->getClientId());
     connect.will = this->will;
     connect.clean_start = clean_start;
-    connect.constructPropertyBuilder();
-    connect.propertyBuilder->writeSessionExpiry(session_expiry_interval);
+    connect.sessionExpiryInterval = session_expiry_interval;
 
     manipulateConnect(connect);
 
     MqttPacket connectPack(connect);
-    this->client->writeMqttPacketAndBlameThisClient(connectPack);
+    client->writeMqttPacketAndBlameThisClient(connectPack);
 
-    waitForConnack();
-    this->client->setAuthenticated(true);
+    if (_waitForConnack)
+    {
+        waitForConnack();
+        client->setAuthenticated(true);
+    }
 }
 
-void FlashMQTestClient::subscribe(const std::string topic, uint8_t qos, bool noLocal, bool retainAsPublished)
+void FlashMQTestClient::subscribe(const std::string topic, uint8_t qos, bool noLocal, bool retainAsPublished, uint32_t subscriptionIdentifier, RetainHandling retainHandling)
 {
+    std::shared_ptr<Client> client = client_weak.lock();
+
     clearReceivedLists();
 
     const uint16_t packet_id = 66;
@@ -193,14 +208,19 @@ void FlashMQTestClient::subscribe(const std::string topic, uint8_t qos, bool noL
     Subscribe sub(client->getProtocolVersion(), packet_id, topic, qos);
     sub.noLocal = noLocal;
     sub.retainAsPublished = retainAsPublished;
+    sub.subscriptionIdentifier = subscriptionIdentifier;
+    sub.retainHandling = retainHandling;
     MqttPacket subPack(sub);
     client->writeMqttPacketAndBlameThisClient(subPack);
 
     waitForCondition([&]() {
-        return  !this->receivedPackets.empty() && this->receivedPackets.front().packetType == PacketType::SUBACK;
+        auto ro = receivedObjects.lock();
+        return !ro->receivedPackets.empty() && ro->receivedPackets.front().packetType == PacketType::SUBACK;
     });
 
-    MqttPacket &subAck = this->receivedPackets.front();
+    auto ro = receivedObjects.lock();
+
+    MqttPacket &subAck = ro->receivedPackets.front();
     SubAckData data = subAck.parseSubAckData();
 
     if (data.packet_id != packet_id)
@@ -214,6 +234,8 @@ void FlashMQTestClient::subscribe(const std::string topic, uint8_t qos, bool noL
 
 void FlashMQTestClient::unsubscribe(const std::string &topic)
 {
+    std::shared_ptr<Client> client = client_weak.lock();
+
     clearReceivedLists();
 
     const uint16_t packet_id = 66;
@@ -223,7 +245,8 @@ void FlashMQTestClient::unsubscribe(const std::string &topic)
     client->writeMqttPacketAndBlameThisClient(unsubPack);
 
     waitForCondition([&]() {
-        return  !this->receivedPackets.empty() && this->receivedPackets.front().packetType == PacketType::UNSUBACK;
+        auto ro = receivedObjects.lock();
+        return  !ro->receivedPackets.empty() && ro->receivedPackets.front().packetType == PacketType::UNSUBACK;
     });
 
     // TODO: parse the UNSUBACK and check reason codes.
@@ -231,6 +254,8 @@ void FlashMQTestClient::unsubscribe(const std::string &topic)
 
 void FlashMQTestClient::publish(Publish &pub)
 {
+    std::shared_ptr<Client> client = client_weak.lock();
+
     clearReceivedLists();
 
     const uint16_t packet_id = 77;
@@ -243,21 +268,24 @@ void FlashMQTestClient::publish(Publish &pub)
     if (pub.qos == 1)
     {
         waitForCondition([&]() {
-           return !this->receivedPackets.empty();
+            auto ro = receivedObjects.lock();
+            return !ro->receivedPackets.empty();
         });
 
-        MqttPacket &pubAckPack = this->receivedPackets.front();
+        auto ro = receivedObjects.lock();
+
+        MqttPacket &pubAckPack = ro->receivedPackets.front();
         pubAckPack.parsePubAckData();
 
         if (pubAckPack.packetType != PacketType::PUBACK)
-            throw std::runtime_error("First packet received from server is not a PUBACK.");
+            throw std::runtime_error("First packet received from server is not a PUBACK, but " + packetTypeToString(pubAckPack.packetType));
 
         if (pubAckPack.getPacketId() != packet_id)
             throw std::runtime_error("Packet ID mismatch between publish and ack on QoS 1 publish.");
 
         // We may have received publishes along with our acks, if we publish and subscribe to the same topic with
         // one client, so we have to filter out the publishes.
-        int metaPacketCount = std::count_if(receivedPackets.begin(), receivedPackets.end(), [](MqttPacket &pack){return pack.packetType != PacketType::PUBLISH;});
+        int metaPacketCount = std::count_if(ro->receivedPackets.begin(), ro->receivedPackets.end(), [](MqttPacket &pack){return pack.packetType != PacketType::PUBLISH;});
 
         if (metaPacketCount != 1)
             throw std::runtime_error("Packet ID mismatch on QoS 1 publish or packet count wrong.");
@@ -265,16 +293,19 @@ void FlashMQTestClient::publish(Publish &pub)
     else if (pub.qos == 2)
     {
         waitForCondition([&]() {
-           return this->receivedPackets.size() >= 2;
+            auto ro = receivedObjects.lock();
+            return ro->receivedPackets.size() >= 2;
         });
 
-        MqttPacket &pubRecPack = this->receivedPackets.front();
+        auto ro = receivedObjects.lock();
+
+        MqttPacket &pubRecPack = ro->receivedPackets.front();
         pubRecPack.parsePubRecData();
-        MqttPacket &pubCompPack = this->receivedPackets.back();
+        MqttPacket &pubCompPack = ro->receivedPackets.back();
         pubCompPack.parsePubComp();
 
         if (pubRecPack.packetType != PacketType::PUBREC)
-            throw std::runtime_error("First packet received from server is not a PUBREC.");
+            throw std::runtime_error("First packet received from server is not a PUBREC, but " + packetTypeToString(pubRecPack.packetType));
 
         if (pubCompPack.packetType != PacketType::PUBCOMP)
             throw std::runtime_error("Last packet received from server is not a PUBCOMP.");
@@ -286,6 +317,8 @@ void FlashMQTestClient::publish(Publish &pub)
 
 void FlashMQTestClient::writeAuth(const Auth &auth)
 {
+    std::shared_ptr<Client> client = client_weak.lock();
+
     MqttPacket pack(auth);
     client->writeMqttPacketAndBlameThisClient(pack);
 }
@@ -299,13 +332,15 @@ void FlashMQTestClient::publish(const std::string &topic, const std::string &pay
 void FlashMQTestClient::waitForQuit()
 {
     testServerWorkerThreadData->queueQuit();
-    testServerWorkerThreadData->waitForQuit();
+    testServerWorkerThreadData.waitForQuit();
 }
 
 void FlashMQTestClient::waitForConnack()
 {
     waitForCondition([&]() {
-        return std::any_of(this->receivedPackets.begin(), this->receivedPackets.end(), [](const MqttPacket &p) {
+        auto ro = receivedObjects.lock();
+
+        return std::any_of(ro->receivedPackets.begin(), ro->receivedPackets.end(), [](const MqttPacket &p) {
             return p.packetType == PacketType::CONNACK || p.packetType == PacketType::AUTH;
         });
     });
@@ -314,7 +349,9 @@ void FlashMQTestClient::waitForConnack()
 void FlashMQTestClient::waitForDisconnectPacket()
 {
     waitForCondition([&]() {
-        return std::any_of(this->receivedPackets.begin(), this->receivedPackets.end(), [](const MqttPacket &p) {
+        auto ro = receivedObjects.lock();
+
+        return std::any_of(ro->receivedPackets.begin(), ro->receivedPackets.end(), [](const MqttPacket &p) {
             return p.packetType == PacketType::DISCONNECT;
         });
     });
@@ -323,18 +360,39 @@ void FlashMQTestClient::waitForDisconnectPacket()
 void FlashMQTestClient::waitForMessageCount(const size_t count, int timeout)
 {
     waitForCondition([&]() {
-        return this->receivedPublishes.size() >= count;
+        auto ro = receivedObjects.lock();
+
+        return ro->receivedPublishes.size() >= count;
     }, timeout);
 }
 
 void FlashMQTestClient::waitForPacketCount(const size_t count, int timeout)
 {
     waitForCondition([&]() {
-        return this->receivedPackets.size() >= count;
+        auto ro = receivedObjects.lock();
+        return ro->receivedPackets.size() >= count;
     }, timeout);
 }
 
-std::shared_ptr<Client> &FlashMQTestClient::getClient()
+std::shared_ptr<Client> FlashMQTestClient::getClient()
 {
-    return this->client;
+    std::shared_ptr<Client> client = client_weak.lock();
+    return client;
+}
+
+std::string FlashMQTestClient::getClientId()
+{
+    std::shared_ptr<Client> client = client_weak.lock();
+    return client->getClientId();
+}
+
+ProtocolVersion FlashMQTestClient::getProtocolVersion()
+{
+    std::shared_ptr<Client> client = client_weak.lock();
+    return client->getProtocolVersion();
+}
+
+bool FlashMQTestClient::clientExpired() const
+{
+    return client_weak.expired();
 }
