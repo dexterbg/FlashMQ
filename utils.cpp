@@ -482,6 +482,30 @@ std::string base64Encode(const unsigned char *input, const int length)
     return result;
 }
 
+/**
+ * hexdecode: decode a hexadecimal encoded string of bytes
+ *  Returns empty string on error
+ */
+std::vector<char> hexdecode(const std::string encval)
+  {
+  std::string value;
+  size_t len = encval.length();
+  if (len == 0)
+    return std::vector<char>();
+  if (encval.find_first_not_of("0123456789ABCDEFabcdef", 0) != std::string::npos || (len & 1))
+    return std::vector<char>();
+  value.reserve(len / 2);
+  char buf[3] = {0};
+  for (size_t i = 0; i < len; i += 2)
+    {
+    buf[0] = encval.at(i);
+    buf[1] = encval.at(i + 1);
+    unsigned char c = strtoul(buf, NULL, 16);
+    value += c;
+    }
+  return std::vector<char>(value.begin(), value.end());
+  }
+
 std::string generateWebsocketAcceptString(const std::string &websocketKey)
 {
     unsigned char md_value[EVP_MAX_MD_SIZE];

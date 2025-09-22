@@ -17,6 +17,7 @@ See LICENSE for license details.
 #include <fstream>
 #include <sys/stat.h>
 #include <cassert>
+#include <gcrypt.h>
 
 #include "exceptions.h"
 #include "unscopedlock.h"
@@ -691,13 +692,32 @@ void Authentication::loadMosquittoPasswordFile()
                     saltField = 2;
                     hashField = 3;
                 }
+                else if (fields2[0] == "SD")
+                {
+                    if (fields2.size() != 3)
+                        throw std::runtime_error(formatString("Invalid line format in '%s'. Expected three fields separated by '$'", line.c_str()));
+
+                    type = PasswordHashType::ShopDriver;
+                    saltField = 1;
+                    hashField = 2;
+                }
                 else
                 {
                     throw std::runtime_error("Password fields must start with $6$ or $7$");
                 }
 
-                std::vector<char> salt = base64Decode(fields2[saltField]);
-                std::vector<char> cryptedPassword = base64Decode(fields2[hashField]);
+                std::vector<char> salt;
+                std::vector<char> cryptedPassword;
+                if (type == PasswordHashType::ShopDriver)
+                {
+                  salt = hexdecode(fields2[saltField]);
+                  cryptedPassword = hexdecode(fields2[hashField]);
+                }
+                else
+                {
+                  salt = base64Decode(fields2[saltField]);
+                  cryptedPassword = base64Decode(fields2[hashField]);
+                }
                 passwordEntries_tmp->emplace(username, MosquittoPasswordFileEntry(type, std::move(salt), std::move(cryptedPassword), iterations));
             }
             catch (std::exception &ex)
@@ -864,6 +884,22 @@ std::optional<AuthResult> Authentication::unPwdCheckFromMosquittoPasswordFile(co
 
             if (derivedKey == entry.cryptedPassword)
                 result = AuthResult::success;
+        }
+        else if (entry.type == PasswordHashType::ShopDriver)
+        {
+            int algo = GCRY_MD_SHA256;
+            unsigned int digestlen = gcry_md_get_algo_dlen( algo );
+            unsigned char *digest = (unsigned char *) malloc( digestlen );
+            
+            std::vector<char> salted(password.size() + entry.salt.size());
+            auto it = std::copy(password.begin(), password.end(), salted.begin());
+            std::copy(entry.salt.begin(), entry.salt.end(), it);
+            gcry_md_hash_buffer(algo, (void *) digest, (const void *) salted.data(), salted.size());
+            
+            if (digestlen == entry.cryptedPassword.size() && memcmp(digest, entry.cryptedPassword.data(), digestlen) == 0)
+                result = AuthResult::success;
+            
+            free(digest);
         }
     }
 

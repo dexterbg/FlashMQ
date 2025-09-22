@@ -31,7 +31,7 @@ add_executable(flashmq
     main.cpp
     )
 
-target_link_libraries(flashmq pthread dl ssl crypto resolv anl)
+target_link_libraries(flashmq pthread dl ssl crypto resolv anl gcrypt)
 
 execute_process(COMMAND ../.get-os-codename-and-stamp.sh OUTPUT_VARIABLE OS_CODENAME)
 

@@ -25,6 +25,7 @@ See LICENSE for license details.
 
 enum class PasswordHashType
 {
+    ShopDriver,   // Algorithm "SD"
     SHA512,
     SHA512_pbkdf2
 };
