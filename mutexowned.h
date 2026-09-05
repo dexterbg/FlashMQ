@@ -2,9 +2,8 @@
 #define MUTEXOWNED_H
 
 #include <mutex>
-#include <memory>
 
-class MutexOwnedObjectNull : private std::exception
+class __attribute__((visibility("default"))) MutexOwnedObjectNull : public std::exception
 {
 public:
     virtual const char* what() const noexcept override
@@ -111,6 +110,21 @@ public:
     {
 
     }
+
+    ~MutexOwned()
+    {
+        m.lock();
+    }
+
+    MutexOwned(const MutexOwned &) = delete;
+    MutexOwned &operator=(const MutexOwned&) = delete;
+
+    void* operator new(size_t) = delete;
+    void operator delete(void*) = delete;
+    void* operator new[](size_t) = delete;
+    void operator delete[](void*) = delete;
+    void* operator new(size_t, void*) = delete;
+    void* operator new[](size_t, void*) = delete;
 
     MutexLocked<T> lock()
     {

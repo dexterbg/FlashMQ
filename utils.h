@@ -44,7 +44,7 @@ if (!static_cast<bool>(val)) \
     fmq_ensure_fail(__FILE__, __LINE__); \
 }
 
-template<typename T> int check(int rc)
+template<typename T> int check(ssize_t rc)
 {
     if (rc < 0)
     {
@@ -59,6 +59,8 @@ template<typename T> int check(int rc)
 std::list<std::string> split(const std::string &input, const char sep, size_t max = std::numeric_limits<int>::max(), bool keep_empty_parts = true);
 std::vector<std::string> splitToVector(const std::string &input, const char sep, size_t max = std::numeric_limits<int>::max(), bool keep_empty_parts = true);
 std::vector<std::string> splitTopic(const std::string &topic);
+
+std::string recompose_topic(const std::vector<std::string> &subtopics);
 
 bool isValidUtf8Generic(const char *s, bool alsoCheckInvalidPublishChars = false);
 
@@ -183,9 +185,9 @@ std::string str_tolower(std::string s);
 bool stringTruthiness(const std::string &val);
 bool isPowerOfTwo(int val);
 
-std::vector<char> base64Decode(const std::string &s);
+std::vector<unsigned char> base64Decode(const std::string &s);
 std::string base64Encode(const unsigned char *input, const int length);
-std::vector<char> hexdecode(const std::string encval);
+std::vector<unsigned char> hexdecode(const std::string encval);
 
 
 void testSsl(const std::string &fullchain, const std::string &privkey);
@@ -414,5 +416,27 @@ struct SysGroupFields
 std::optional<SysGroupFields> get_gr_name(const std::string &group);
 
 std::optional<unsigned long> try_stoul(const std::string &s) noexcept;
+
+template<typename Tresult, typename Tinput>
+std::vector<Tresult> make_vector(const Tinput &input, const size_t offset, const size_t len)
+{
+    if (len + offset > input.size())
+        throw std::out_of_range("make_vector");
+
+    return std::vector<Tresult>(input.begin() + offset, input.begin() + offset + len);
+}
+
+template<typename T>
+std::string make_string(const T &input, const size_t offset, const size_t len)
+{
+    if (len + offset > input.size())
+        throw std::out_of_range("make_string");
+
+    return std::string(input.begin() + offset, input.begin() + offset + len);
+}
+
+std::string redact_right(std::string s);
+
+bool contains_value_greater_than(const std::vector<uint8_t> &v, const uint8_t x);
 
 #endif // UTILS_H

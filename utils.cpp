@@ -15,7 +15,6 @@ See LICENSE for license details.
 #include <sys/time.h>
 #include <sys/statvfs.h>
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
 #include <signal.h>
 #include <iomanip>
@@ -35,6 +34,8 @@ See LICENSE for license details.
 #include "sslctxmanager.h"
 #include "logger.h"
 #include "evpencodectxmanager.h"
+#include "settings.h"
+#include "threadglobals.h"
 
 
 std::list<std::string> split(const std::string &input, const char sep, size_t max, bool keep_empty_parts)
@@ -140,9 +141,13 @@ bool containsDangerousCharacters(const std::string &s)
 
 std::vector<std::string> splitTopic(const std::string &topic)
 {
+    const Settings *settings = ThreadGlobals::getSettings();
+    const size_t limit{settings ? settings->maxTopicSplitDepth : std::numeric_limits<uint16_t>::max()};
+    assert(limit > 0);
+
 #ifdef __SSE4_2__
     thread_local static SimdUtils simdUtils;
-    return simdUtils.splitTopic(topic);
+    const std::vector<std::string> output = simdUtils.splitTopic(topic);
 #else
     std::vector<std::string> output;
     output.reserve(16);
@@ -154,9 +159,12 @@ std::vector<std::string> splitTopic(const std::string &topic)
         output.emplace_back(start, sep_pos);
         start = sep_pos + 1;
     } while (sep_pos != topic.end());
+#endif
+
+    if (output.size() > limit)
+        throw std::runtime_error("Topic/filter contains more components than 'max_topic_split_depth'");
 
     return output;
-#endif
 }
 
 std::vector<std::string> splitToVector(const std::string &input, const char sep, size_t max, bool keep_empty_parts)
@@ -285,7 +293,7 @@ bool isPowerOfTwo(int n)
     return (n != 0) && (n & (n - 1)) == 0;
 }
 
-std::vector<char> base64Decode(const std::string &s)
+std::vector<unsigned char> base64Decode(const std::string &s)
 {
     if (s.length() % 4 != 0)
         throw std::runtime_error("Decoding invalid base64 string");
@@ -293,33 +301,32 @@ std::vector<char> base64Decode(const std::string &s)
     if (s.empty())
         throw std::runtime_error("Trying to base64 decode an empty string.");
 
-    std::vector<char> tmp(s.size());
+    const std::vector<unsigned char> input(s.begin(), s.end());
+    std::vector<unsigned char> tmp(input.size() + 16);
 
     int outl = 0;
     int outl_total = 0;
 
     EvpEncodeCtxManager b64_ctx;
-    if (EVP_DecodeUpdate(b64_ctx.ctx, reinterpret_cast<unsigned char*>(tmp.data()), &outl, reinterpret_cast<const unsigned char*>(s.c_str()), s.size()) < 0)
+    if (EVP_DecodeUpdate(b64_ctx.ctx.get(), tmp.data(), &outl, input.data(), input.size()) < 0)
         throw std::runtime_error("Failure in EVP_DecodeUpdate()");
     outl_total += outl;
-    if (EVP_DecodeFinal(b64_ctx.ctx, reinterpret_cast<unsigned char*>(tmp[outl_total]), &outl) < 0)
+    if (EVP_DecodeFinal(b64_ctx.ctx.get(), tmp.data() + outl_total, &outl) < 0)
         throw std::runtime_error("Failure in EVP_DecodeFinal()");
-    std::vector<char> result(outl_total);
-    std::memcpy(result.data(), tmp.data(), outl_total);
+    std::vector<unsigned char> result = make_vector<unsigned char>(tmp, 0, outl_total);
     return result;
 }
 
 std::string base64Encode(const unsigned char *input, const int length)
 {
     const int pl = 4*((length+2)/3);
-    char *output = reinterpret_cast<char *>(calloc(pl+1, 1));
-    const int ol = EVP_EncodeBlock(reinterpret_cast<unsigned char *>(output), input, length);
-    std::string result(output);
-    free(output);
+    std::vector<unsigned char> output(pl + 1);
+    const int ol = EVP_EncodeBlock(output.data(), input, length);
 
     if (pl != ol)
         throw std::runtime_error("Base64 encode error.");
 
+    std::string result = make_string(output, 0, ol);
     return result;
 }
 
@@ -327,14 +334,14 @@ std::string base64Encode(const unsigned char *input, const int length)
  * hexdecode: decode a hexadecimal encoded string of bytes
  *  Returns empty string on error
  */
-std::vector<char> hexdecode(const std::string encval)
+std::vector<unsigned char> hexdecode(const std::string encval)
   {
   std::string value;
   size_t len = encval.length();
   if (len == 0)
-    return std::vector<char>();
+    return std::vector<unsigned char>();
   if (encval.find_first_not_of("0123456789ABCDEFabcdef", 0) != std::string::npos || (len & 1))
-    return std::vector<char>();
+    return std::vector<unsigned char>();
   value.reserve(len / 2);
   char buf[3] = {0};
   for (size_t i = 0; i < len; i += 2)
@@ -344,7 +351,7 @@ std::vector<char> hexdecode(const std::string encval)
     unsigned char c = strtoul(buf, NULL, 16);
     value += c;
     }
-  return std::vector<char>(value.begin(), value.end());
+  return std::vector<unsigned char>(value.begin(), value.end());
   }
 
 // Using a separate ssl context to test, because it's the easiest way to load certs and key atomitcally.
@@ -432,8 +439,7 @@ std::string_view dirnameOf(std::string_view path)
 
 size_t getFileSize(const std::string &path)
 {
-    struct stat statbuf;
-    memset(&statbuf, 0, sizeof(struct stat));
+    struct stat statbuf {};
     if (stat(path.c_str(), &statbuf) < 0)
         throw std::runtime_error("Can't get size of " + path);
 
@@ -445,8 +451,7 @@ size_t getFileSize(const std::string &path)
 
 uint64_t getFreeSpace(const std::string &path)
 {
-    struct statvfs statbuf;
-    memset(&statbuf, 0, sizeof(struct statvfs));
+    struct statvfs statbuf {};
 
     if (statvfs(path.c_str(), &statbuf) < 0)
         throw std::runtime_error("Can't get free space of " + path);
@@ -466,7 +471,7 @@ sa_family_t getFamilyFromSockAddr(const sockaddr *addr)
     if (!addr)
         return AF_UNSPEC;
 
-    sockaddr tmp;
+    sockaddr tmp {};
     std::memcpy(&tmp, addr, sizeof(tmp));
 
     return tmp.sa_family;
@@ -701,8 +706,7 @@ std::string timestampWithMillis()
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
     const time_t timer = std::chrono::system_clock::to_time_t(now);
 
-    struct tm my_tm;
-    memset(&my_tm, 0, sizeof(struct tm));
+    struct tm my_tm {};
     struct tm *my_tm_result = localtime_r(&timer, &my_tm);
 
     if (!my_tm_result)
@@ -985,8 +989,7 @@ void unlink_if_sock(const std::string &path)
     if (path.empty())
         return;
 
-    struct stat statbuf;
-    std::memset(&statbuf, 0, sizeof(statbuf));
+    struct stat statbuf {};
     if (lstat(path.c_str(), &statbuf) < 0)
         return;
 
@@ -1004,9 +1007,8 @@ void fmq_ensure_fail(const char *file, int line)
 
 std::optional<SysUserFields> get_pw_name(const std::string &user)
 {
-    struct passwd pwd;
+    struct passwd pwd {};
     struct passwd *result = nullptr;
-    std::memset(&pwd, 0, sizeof(pwd));
     std::vector<char> buf(16384);
 
     if (getpwnam_r(user.c_str(), &pwd, buf.data(), buf.size(), &result) != 0)
@@ -1028,9 +1030,8 @@ std::optional<SysUserFields> get_pw_name(const std::string &user)
 
 std::optional<SysGroupFields> get_gr_name(const std::string &group)
 {
-    struct group grp;
+    struct group grp {};
     struct group *result = nullptr;
-    std::memset(&grp, 0, sizeof(grp));
     std::vector<char> buf(16384);
 
     if (getgrnam_r(group.c_str(), &grp, buf.data(), buf.size(), &result) != 0)
@@ -1067,4 +1068,55 @@ std::optional<unsigned long> try_stoul(const std::string &s) noexcept
     }
 
     return {};
+}
+
+std::string recompose_topic(const std::vector<std::string> &subtopics)
+{
+    std::string result;
+
+    for (const auto &s : subtopics)
+    {
+        if (!result.empty())
+            result.push_back('/');
+        result.append(s);
+    }
+
+    return result;
+}
+
+std::string redact_right(std::string s)
+{
+    const std::size_t start = s.size() / 2;
+    std::fill(s.begin() + start, s.end(), 'X');
+    return s;
+}
+
+bool contains_value_greater_than(const std::vector<uint8_t> &data, const uint8_t val)
+{
+    size_t i = 0;
+
+#ifdef __SSE4_2__
+    if (data.size() >= 16)
+    {
+        const __m128i val_vector = _mm_set1_epi8(val);
+
+        for (; i <= data.size() - 16; i += 16)
+        {
+            const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data.data() + i));
+            const __m128i clamped = _mm_min_epu8(x, val_vector);
+            const __m128i different = _mm_cmpeq_epi8(x, clamped);
+
+            if (_mm_movemask_epi8(different) != 0xFFFF)
+                return true;
+        }
+    }
+#endif
+
+    for (; i < data.size(); ++i)
+    {
+        if (data[i] > val)
+            return true;
+    }
+
+    return false;
 }

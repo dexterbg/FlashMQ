@@ -87,6 +87,12 @@ set(FLASHMQ_HEADERS
     ${RELPATH}fmqsockaddr.h
     ${RELPATH}flags.h
     ${RELPATH}persistencefunctions.h
+    ${RELPATH}clientacceptqueue.h
+    ${RELPATH}checkedsharedptr.h
+    ${RELPATH}flashmq_public.h
+    ${RELPATH}sdnotify.h
+    ${RELPATH}threadlocked.h
+    ${RELPATH}usedids.h
 )
 
 set(FLASHMQ_IMPLS
@@ -153,4 +159,7 @@ set(FLASHMQ_IMPLS
     ${RELPATH}fmqsockaddr.cpp
     ${RELPATH}fmqssl.cpp
     ${RELPATH}persistencefunctions.cpp
+    ${RELPATH}clientacceptqueue.cpp
+    ${RELPATH}sdnotify.cpp
+    ${RELPATH}usedids.cpp
     )

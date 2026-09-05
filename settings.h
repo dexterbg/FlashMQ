@@ -57,6 +57,12 @@ enum class PersistenceDataToSave
     BridgeInfo = 3
 };
 
+enum class RetainedMessagesNodeCreationLimitEnforcementMode
+{
+    Reject,
+    Log
+};
+
 void checkUniqueBridgeNames(const std::list<BridgeConfig> &bridges);
 
 class Settings
@@ -78,6 +84,7 @@ public:
     bool pluginSerializeInit = false;
     bool pluginSerializeAuthChecks = false;
     bool logSubscriptions = false;
+    bool logPublishes = false;
     bool subscriptionIdentifierEnabled = true;
     int clientInitialBufferSize = 1024; // Must be power of 2
     uint32_t maxPacketSize = ABSOLUTE_MAX_PACKET_SIZE;
@@ -85,6 +92,7 @@ public:
     uint16_t maxIncomingTopicAliasValue = 65535;
     uint16_t maxOutgoingTopicAliasValue = 65535;
     uint8_t maxQos = 2;
+    uint16_t maxStringLength = 4096;
     Mqtt3QoSExceedAction mqtt3QoSExceedAction = Mqtt3QoSExceedAction::Disconnect;
 #ifdef TESTING
     std::optional<bool> logDebug;
@@ -108,10 +116,15 @@ public:
     uint32_t retainedMessagesDeliveryLimit = 2048;
     std::chrono::seconds subscriptionNodeLifetime = std::chrono::seconds(3600);
     uint32_t retainedMessagesNodeLimit = std::numeric_limits<uint32_t>::max();
+    RetainedMessagesNodeCreationLimitEnforcementMode retainedMessagesNodeCreationLimitEnforcementMode = RetainedMessagesNodeCreationLimitEnforcementMode::Reject;
+    ssize_t retainedMessagesNodeCreationLimitEnforcementDepth = std::numeric_limits<uint16_t>::max();
+    ssize_t retainedMessagesNodeCreationLimit = std::numeric_limits<ssize_t>::max();
+    size_t retainedMessageMaxPayloadSize = std::numeric_limits<size_t>::max();
     std::chrono::seconds retainedMessageNodeLifetime = std::chrono::seconds(0);
     RetainedMessagesMode retainedMessagesMode = RetainedMessagesMode::Enabled;
     SharedSubscriptionTargeting sharedSubscriptionTargeting = SharedSubscriptionTargeting::RoundRobin;
     uint16_t minimumWildcardSubscriptionDepth = 0;
+    uint16_t maxTopicSplitDepth = 128;
     WildcardSubscriptionDenyMode wildcardSubscriptionDenyMode = WildcardSubscriptionDenyMode::DenyAll;
     bool zeroByteUsernameIsAnonymous = false;
     std::chrono::milliseconds maxEventLoopDrift = std::chrono::milliseconds(2000);

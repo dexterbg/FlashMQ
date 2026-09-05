@@ -11,6 +11,7 @@ See LICENSE for license details.
 #include "persistencefunctions.h"
 #include "logger.h"
 #include "globals.h"
+#include "globber.h"
 
 /**
  * @brief saveState saves sessions and such to files. It's run in the main thread, but also dedicated threads. For that,
@@ -30,19 +31,17 @@ void saveState(const Settings &settings, const std::list<BridgeInfoForSerializin
         if (settings.persistenceDataToSave.hasNone())
             return;
 
-        std::shared_ptr<SubscriptionStore> subscriptionStore = globals->subscriptionStore;
-
         if (settings.persistenceDataToSave.hasFlagSet(PersistenceDataToSave::RetainedMessages)
             && settings.retainedMessagesMode == RetainedMessagesMode::Enabled)
         {
             const std::string retainedDBPath = settings.getRetainedMessagesDBFile();
-            subscriptionStore->saveRetainedMessages(retainedDBPath, in_background);
+            globals->subscriptionStore.saveRetainedMessages(retainedDBPath, in_background);
         }
 
         if (settings.persistenceDataToSave.hasFlagSet(PersistenceDataToSave::SessionsAndSubscriptions))
         {
             const std::string sessionsDBPath = settings.getSessionsDBFile();
-            subscriptionStore->saveSessionsAndSubscriptions(sessionsDBPath);
+            globals->subscriptionStore.saveSessionsAndSubscriptions(sessionsDBPath);
         }
 
         if (settings.persistenceDataToSave.hasFlagSet(PersistenceDataToSave::BridgeInfo))
@@ -107,4 +106,16 @@ std::list<BridgeConfig> loadBridgeInfo(Settings &settings)
     }
 
     return bridges;
+}
+
+void correctBackupDbPermissions(const std::string &dir)
+{
+    Globber glob;
+    const std::string backups_glob = dir + "/*.db.*";
+    auto matches = glob.getGlob(backups_glob);
+
+    for (const auto &s : matches)
+    {
+        chmod(s.c_str(), S_IRUSR | S_IWUSR);
+    }
 }

@@ -159,6 +159,7 @@ class MainTests
 
     void testExpiredQueuedMessages();
     void testQoSPublishQueue();
+    void testQoSPublishQueueMemoryLeak();
 
     void testTimePointToAge();
 
@@ -212,6 +213,7 @@ class MainTests
     void testAlsoDontApproveOnErrorInPluginWithWildcardDenyMode();
     void testDenyWildcardSubscription();
     void testUserPropertiesPresent();
+    void testPublishInThread();
 
     void testPublishToItself();
     void testNoLocalPublishToItself();
@@ -242,6 +244,14 @@ class MainTests
 
     void forkingTestSaveAndLoadDelayedWill();
 
+    void testUsedIds();
+    void testUsedIds2();
+    void testUsedIds3();
+    void testUsedIds4();
+    void testUsedIdsRandomDraining();
+    void testUsedIdsSpeed();
+    void test_contains_value_greater_than();
+    void testBase64();
     void testNoCopy();
     void testSessionTakeoverOtherUsername();
     void testCorrelationData();
@@ -264,7 +274,7 @@ class MainTests
 public:
     MainTests();
 
-    bool test(bool skip_tests_with_internet, bool skip_server_tests, const std::vector<std::string> &tests);
+    bool test(bool skip_tests_with_internet, bool skip_server_tests, bool abort_on_first_fail, const std::vector<std::string> &tests);
 };
 
 #endif // MAINTESTS_H

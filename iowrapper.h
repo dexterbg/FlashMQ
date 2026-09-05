@@ -75,7 +75,7 @@ struct IncompleteSslWrite
 
 struct IncompleteWebsocketRead
 {
-    size_t frame_bytes_left = 0;
+    uint64_t frame_bytes_left = 0;
     char maskingKey[4];
     unsigned int maskingKeyI = 0;
     WebsocketOpcode opcode;
@@ -91,6 +91,13 @@ enum class WebsocketState
     NotUpgraded,
     Upgrading,
     Upgraded
+};
+
+enum class HaProxyStage
+{
+    HeaderPending,
+    AdditionalBytesPending,
+    DoneOrNotNeeded
 };
 
 /**
@@ -114,7 +121,11 @@ class IoWrapper
     IncompleteWebsocketRead incompleteWebsocketRead;
     CirBuf websocketWriteRemainder;
 
-    bool _needsHaProxyParsing = false;
+    uint16_t mHaProxyAdditionalBytesLeft = 0;
+    HaProxyStage mHaProxyStage = HaProxyStage::DoneOrNotNeeded;
+    HaProxyConnectionType mHaProxyConnectionType = HaProxyConnectionType::None;
+    std::vector<unsigned char> mHaProxyAdditionalData;
+    std::optional<std::string> mHaProxySslCnName;
 
     Logger *logger = Logger::getInstance();
 
@@ -143,9 +154,12 @@ public:
     X509Manager getPeerCertificate() const;
     const char *getSslVersion() const;
 
-    bool needsHaProxyParsing() const;
-    std::tuple<HaProxyConnectionType, std::optional<FMQSockaddr>> readHaProxyData(int fd);
-    void setHaProxy(bool val);
+    const std::optional<std::string> &getHaProxySslCnName() const { return mHaProxySslCnName; }
+    HaProxyStage getHaProxyStage() const { return mHaProxyStage; }
+    HaProxyConnectionType getHaProxyConnectionType() const { return mHaProxyConnectionType; }
+    std::optional<FMQSockaddr> readHaProxyHeader(int fd);
+    void readHaProxyAdditionalData(int fd);
+    void setHaProxy();
 
 #ifndef NDEBUG
     void setFakeUpgraded();

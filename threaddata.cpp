@@ -19,6 +19,11 @@ See LICENSE for license details.
 #include "utils.h"
 #include "threadloop.h"
 
+void logStringStreamQueuedHelper(std::ostringstream &oss, Client *client)
+{
+    oss << client->repr();
+}
+
 KeepAliveCheck::KeepAliveCheck(const std::shared_ptr<Client> client) :
     client(client)
 {
@@ -33,12 +38,13 @@ QueuedRetainedMessage::QueuedRetainedMessage(const Publish &p, const std::vector
 
 }
 
-ThreadData::ThreadData(int threadnr, const Settings &settings, const std::shared_ptr<PluginLoader> &pluginLoader) :
+ThreadData::ThreadData(int threadnr, const Settings &settings, const std::shared_ptr<PluginLoader> &pluginLoader, const std::weak_ptr<MainApp> mainApp) :
     epollfd(check<std::runtime_error>(epoll_create(999))),
     pluginLoader(pluginLoader),
     settingsLocalCopy(settings),
     authentication(settingsLocalCopy),
-    threadnr(threadnr)
+    threadnr(threadnr),
+    mMainApp(mainApp)
 {
     logger = Logger::getInstance();
 
@@ -52,11 +58,10 @@ ThreadData::ThreadData(int threadnr, const Settings &settings, const std::shared
 
     randomish.seed(get_random_int<unsigned long>());
 
-    struct epoll_event ev;
-    std::array<int, 2> event_fds {taskEventFd, disconnectingAllEventFd};
+    std::array<int, 3> event_fds {taskEventFd, disconnectingAllEventFd, pub->acceptQueue.event_fd.get()};
     for (int efd : event_fds)
     {
-        memset(&ev, 0, sizeof (struct epoll_event));
+        struct epoll_event ev{};
         ev.data.fd = efd;
         ev.events = EPOLLIN;
         check<std::runtime_error>(epoll_ctl(this->epollfd.get(), EPOLL_CTL_ADD, efd, &ev));
@@ -76,6 +81,22 @@ ThreadData::~ThreadData()
 
 }
 
+void ThreadData::setName()
+{
+    this->thread_id = pthread_self();
+    std::string name("FlashMQ T " + std::to_string(this->threadnr));
+
+    if (!this->threadPrefix.empty())
+        name = this->threadPrefix + " T " + std::to_string(this->threadnr);
+
+    pthread_setname_np(this->thread_id, name.c_str());
+}
+
+void ThreadData::setThreadPrefix(const std::string &prefix)
+{
+    this->threadPrefix = prefix.substr(0, 8);
+}
+
 void ThreadData::quit()
 {
     running = false;
@@ -89,7 +110,7 @@ void ThreadData::quit()
  */
 void ThreadData::queuePublishStatsOnDollarTopic(std::vector<std::shared_ptr<ThreadData>> &threads)
 {
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&ThreadData::publishStatsOnDollarTopic, this, threads);
     task_queue_locked->push_back(f);
@@ -99,7 +120,7 @@ void ThreadData::queuePublishStatsOnDollarTopic(std::vector<std::shared_ptr<Thre
 
 void ThreadData::queueSendingQueuedWills()
 {
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&ThreadData::sendQueuedWills, this);
     task_queue_locked->push_back(f);
@@ -109,7 +130,7 @@ void ThreadData::queueSendingQueuedWills()
 
 void ThreadData::queueRemoveExpiredSessions()
 {
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&ThreadData::removeExpiredSessions, this);
     task_queue_locked->push_back(f);
@@ -119,11 +140,10 @@ void ThreadData::queueRemoveExpiredSessions()
 
 void ThreadData::queuePurgeSubscriptionTree()
 {
-    std::shared_ptr<SubscriptionStore> subscriptionStore = globals->subscriptionStore;
-    if (subscriptionStore->hasDeferredSubscriptionTreeNodesForPurging())
+    if (globals->subscriptionStore.hasDeferredSubscriptionTreeNodesForPurging())
         return;
 
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&ThreadData::purgeSubscriptionTree, this);
     task_queue_locked->push_back(f);
@@ -133,11 +153,10 @@ void ThreadData::queuePurgeSubscriptionTree()
 
 void ThreadData::queueRemoveExpiredRetainedMessages()
 {
-    std::shared_ptr<SubscriptionStore> subscriptionStore = globals->subscriptionStore;
-    if (subscriptionStore->hasDeferredRetainedMessageNodesForPurging())
+    if (globals->subscriptionStore.hasDeferredRetainedMessageNodesForPurging())
         return;
 
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&ThreadData::removeExpiredRetainedMessages, this);
     task_queue_locked->push_back(f);
@@ -145,10 +164,10 @@ void ThreadData::queueRemoveExpiredRetainedMessages()
     wakeUpThread();
 }
 
-void ThreadData::queueClientNextKeepAliveCheck(
-    std::shared_ptr<Client> &client, bool keepRechecking,
-    MutexLocked<std::map<std::chrono::seconds, std::vector<KeepAliveCheck>>> &queued_checks_locked)
+void ThreadData::queueClientNextKeepAliveCheck(std::shared_ptr<Client> &client, bool keepRechecking)
 {
+    assert(pthread_self() == thread_id);
+
     const std::chrono::seconds k = client->getSecondsTillKeepAliveAction();
 
     if (k == std::chrono::seconds(0))
@@ -158,14 +177,10 @@ void ThreadData::queueClientNextKeepAliveCheck(
 
     KeepAliveCheck check(client);
     check.recheck = keepRechecking;
-    queued_checks_locked->operator[](when).push_back(check);
+    priv->queuedKeepAliveChecks[when].push_back(check);
 }
 
-void ThreadData::queueClientNextKeepAliveCheck(std::shared_ptr<Client> &client, bool keepRechecking)
-{
-    auto queued_checks_locked = queuedKeepAliveChecks.lock();
-    queueClientNextKeepAliveCheck(client, keepRechecking, queued_checks_locked);
-}
+
 
 /**
  * @brief ThreadData::continuationOfAuthentication is logic that either needs to be called synchronously, or by the a plugin.
@@ -179,8 +194,6 @@ void ThreadData::queueClientNextKeepAliveCheck(std::shared_ptr<Client> &client, 
 void ThreadData::continuationOfAuthentication(std::shared_ptr<Client> &client, AuthResult authResult, const std::string &authMethod, const std::string &returnData)
 {
     assert(pthread_self() == thread_id);
-
-    std::shared_ptr<SubscriptionStore> subscriptionStore = globals->subscriptionStore;
 
     if (authResult == AuthResult::auth_continue)
     {
@@ -202,7 +215,7 @@ void ThreadData::continuationOfAuthentication(std::shared_ptr<Client> &client, A
                 client->setWillFromStaged();
             }
 
-            subscriptionStore->registerClientAndKickExistingOne(client);
+            globals->subscriptionStore.registerClientAndKickExistingOne(client);
             client->sendConnackSuccess();
             client->setAuthenticated(true);
             client->getSession()->sendAllPendingQosData();
@@ -243,13 +256,13 @@ void ThreadData::clientDisconnectEvent(const std::string &clientid)
 
 void ThreadData::bridgeReconnect()
 {
-    auto clients_locked = clients.lock();
+    acceptPendingBridges();
 
     bool requeue = false;
     std::shared_ptr<BridgeState> bridge;
     std::shared_ptr<ThreadData> _threadData;
 
-    for (auto &pair : clients_locked->bridges)
+    for (auto &pair : priv->clients.bridges)
     {
         bridge = pair.second;
 
@@ -261,7 +274,7 @@ void ThreadData::bridgeReconnect()
             bridge->initSSL(false);
 
             std::shared_ptr<Client> client;
-            std::shared_ptr<Session> session = bridge->session.lock();
+            std::shared_ptr<Session> session = bridge->session->lock();
 
             if (session)
                 client = session->makeSharedClient();
@@ -274,7 +287,7 @@ void ThreadData::bridgeReconnect()
                 continue;
             }
 
-            _threadData = bridge->threadData.lock();
+            _threadData = bridge->threadData->lock();
 
             if (!_threadData)
                 continue;
@@ -326,20 +339,16 @@ void ThreadData::bridgeReconnect()
                 clientSSL.set_fd(sockfd);
             }
 
-            std::shared_ptr<Client> c(new Client(ClientType::LocalBridge, sockfd, _threadData, std::move(clientSSL), ConnectionProtocol::Mqtt, false, addr.getSockaddr(), settingsLocalCopy));
+            std::shared_ptr<Client> c = std::make_shared<Client>(ClientType::LocalBridge, sockfd, _threadData, std::move(clientSSL),
+                ConnectionProtocol::Mqtt, HaProxyMode::Off, addr.getSockaddr(), settingsLocalCopy);
+            c->addToEpoll(EPOLLIN | EPOLLOUT);
             c->setBridgeState(bridge);
             if (bridge->c.maxBufferSize)
                 c->setMaxBufSizeOverride(bridge->c.maxBufferSize.value());
 
             logger->logf(LOG_NOTICE, "Connecting brige: %s", c->repr().c_str());
 
-            clients_locked->by_fd[sockfd] = c;
-
-            struct epoll_event ev;
-            memset(&ev, 0, sizeof (struct epoll_event));
-            ev.data.fd = sockfd;
-            ev.events = EPOLLIN | EPOLLOUT;
-            check<std::runtime_error>(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, sockfd, &ev));
+            priv->clients.by_fd[sockfd] = c;
 
             queueClientNextKeepAliveCheck(c, true);
 
@@ -350,9 +359,8 @@ void ThreadData::bridgeReconnect()
             }
             else
             {
-                std::shared_ptr<SubscriptionStore> subscriptionStore = globals->subscriptionStore;
-                session = subscriptionStore->getBridgeSession(c);
-                bridge->session = session;
+                session = globals->subscriptionStore.getBridgeSession(c);
+                bridge->session = std::weak_ptr<Session>(session);
             }
 
             session->setLocalPrefix(bridge->c.local_prefix);
@@ -362,7 +370,7 @@ void ThreadData::bridgeReconnect()
         }
         catch (std::exception &ex)
         {
-            logger->log(LOG_ERR) << "Error creating bridge '" << bridge->c.clientidPrefix << "': " << ex.what();
+            logger->log(LOG_WARNING) << "Error creating bridge '" << bridge->c.clientidPrefix << "': " << ex.what();
             bridge->registerReconnect();
 
             if (_threadData && bridge)
@@ -373,11 +381,12 @@ void ThreadData::bridgeReconnect()
     if (requeue)
     {
         auto f = std::bind(&ThreadData::bridgeReconnect, this);
-        delayedTasks.addTask(f, 500);
+        pub->delayedTasks.addTask(f, 500);
     }
 }
 
-void ThreadData::queueContinuationOfAuthentication(const std::shared_ptr<Client> &client, AuthResult authResult, const std::string &authMethod, const std::string &returnData)
+void ThreadData::queueContinuationOfAuthentication(
+        const std::shared_ptr<Client> &client, AuthResult authResult, const std::string &authMethod, const std::string &returnData, const uint32_t delay_in_ms)
 {
     auto f = [client, authResult, authMethod, returnData]
     {
@@ -386,10 +395,22 @@ void ThreadData::queueContinuationOfAuthentication(const std::shared_ptr<Client>
 
     bool wake_up_needed = false;
 
+    if (delay_in_ms == 0)
     {
-        auto task_queue_locked = taskQueue.lock();
+        auto task_queue_locked = pub->taskQueue.lock();
         wake_up_needed = task_queue_locked->empty();
         task_queue_locked->push_back(std::move(f));
+    }
+    else
+    {
+        auto fdelayed = [this, f, delay_in_ms]
+        {
+            this->addDelayedTask(f, delay_in_ms);
+        };
+
+        auto task_queue_locked = pub->taskQueue.lock();
+        wake_up_needed = task_queue_locked->empty();
+        task_queue_locked->push_back(std::move(fdelayed));
     }
 
     if (wake_up_needed)
@@ -400,24 +421,20 @@ void ThreadData::clientDisconnectActions(
         bool authenticated, const std::string &clientid, std::shared_ptr<WillPublish> &willPublish, std::shared_ptr<Session> &session,
         std::weak_ptr<BridgeState> &bridgeState, const std::string &disconnect_reason)
 {
-    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
-
-    assert(store);
-
     publishBridgeState(bridgeState.lock(), false, disconnect_reason);
 
     if (willPublish)
     {
-        store->queueOrSendWillMessage(willPublish, session);
+        globals->subscriptionStore.queueOrSendWillMessage(willPublish, session);
     }
 
     if (session && session->getDestroyOnDisconnect())
     {
-        store->removeSession(session);
+        globals->subscriptionStore.removeSession(session);
     }
     else
     {
-        store->queueSessionRemoval(session);
+        globals->subscriptionStore.queueSessionRemoval(session);
     }
 
     if (authenticated)
@@ -433,7 +450,7 @@ void ThreadData::queueClientDisconnectActions(
                 std::move(session), std::move(bridgeState), disconnect_reason);
     assert(!willPublish);
     assert(!session);
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
     task_queue_locked->push_back(std::move(f));
 
     wakeUpThread();
@@ -444,7 +461,7 @@ void ThreadData::queueBridgeReconnect()
     auto f = std::bind(&ThreadData::bridgeReconnect, this);
 
     {
-        auto task_queue_locked = taskQueue.lock();
+        auto task_queue_locked = pub->taskQueue.lock();
         task_queue_locked->push_back(f);
     }
 
@@ -453,29 +470,29 @@ void ThreadData::queueBridgeReconnect()
 
 void ThreadData::publishStatsOnDollarTopic(std::vector<std::shared_ptr<ThreadData>> &threads)
 {
-    uint nrOfClients = 0;
+    size_t nrOfClients = 0;
     double receivedMessageCountPerSecond = 0;
-    uint64_t receivedMessageCount = 0;
+    int64_t receivedMessageCount = 0;
     double sentMessageCountPerSecond = 0;
-    uint64_t sentMessageCount = 0;
+    int64_t sentMessageCount = 0;
 
     double mqttConnectCountPerSecond = 0;
-    uint64_t mqttConnectCount = 0;
+    int64_t mqttConnectCount = 0;
 
     double aclReadChecksPerSecond = 0;
-    uint64_t aclReadCheckCount = 0;
+    int64_t aclReadCheckCount = 0;
 
     double aclWriteChecksPerSecond = 0;
-    uint64_t aclWriteCheckCount = 0;
+    int64_t aclWriteCheckCount = 0;
 
     double aclSubscribeChecksPerSecond = 0;
-    uint64_t aclSubscribeCheckCount = 0;
+    int64_t aclSubscribeCheckCount = 0;
 
     double aclRegisterWillChecksPerSecond = 0;
-    uint64_t aclRegisterWillCheckCount = 0;
+    int64_t aclRegisterWillCheckCount = 0;
 
     double retainedMessagesSetPerSecond = 0;
-    uint64_t retainedMessagesSetCount = 0;
+    int64_t retainedMessagesSetCount = 0;
 
     for (const std::shared_ptr<ThreadData> &thread : threads)
     {
@@ -509,59 +526,65 @@ void ThreadData::publishStatsOnDollarTopic(std::vector<std::shared_ptr<ThreadDat
         publishStat("$SYS/broker/threads/" + std::to_string(thread->threadnr) + "/drift/moving_avg__ms", thread->driftCounter.getAvgDrift().count());
 
         publishStat("$SYS/broker/threads/" + std::to_string(thread->threadnr) + "/retained_deferrals/count", thread->deferredRetainedMessagesSet.get());
-        publishStat("$SYS/broker/threads/" + std::to_string(thread->threadnr) + "/retained_deferrals/persecond", thread->deferredRetainedMessagesSet.getPerSecond());
+        publishStat("$SYS/broker/threads/" + std::to_string(thread->threadnr) + "/retained_deferrals/persecond",
+            static_cast<int64_t>(thread->deferredRetainedMessagesSet.getPerSecond()));
         publishStat("$SYS/broker/threads/" + std::to_string(thread->threadnr) + "/retained_deferrals/timeout/count", thread->deferredRetainedMessagesSetTimeout.get());
-        publishStat("$SYS/broker/threads/" + std::to_string(thread->threadnr) + "/retained_deferrals/timeout/persecond", thread->deferredRetainedMessagesSetTimeout.getPerSecond());
+        publishStat("$SYS/broker/threads/" + std::to_string(thread->threadnr) + "/retained_deferrals/timeout/persecond",
+            static_cast<int64_t>(thread->deferredRetainedMessagesSetTimeout.getPerSecond()));
     }
 
     publishStat("$SYS/broker/network/socketconnects/total", globals->stats.socketConnects.get());
-    publishStat("$SYS/broker/network/socketconnects/persecond", globals->stats.socketConnects.getPerSecond());
+    publishStat("$SYS/broker/network/socketconnects/persecond", static_cast<int64_t>(globals->stats.socketConnects.getPerSecond()));
 
     publishStat("$SYS/broker/clients/mqttconnects/total", mqttConnectCount);
-    publishStat("$SYS/broker/clients/mqttconnects/persecond", mqttConnectCountPerSecond);
+    publishStat("$SYS/broker/clients/mqttconnects/persecond", static_cast<int64_t>(mqttConnectCountPerSecond));
 
     publishStat("$SYS/broker/clients/total", nrOfClients);
 
     publishStat("$SYS/broker/load/messages/received/total", receivedMessageCount);
-    publishStat("$SYS/broker/load/messages/received/persecond", receivedMessageCountPerSecond);
+    publishStat("$SYS/broker/load/messages/received/persecond", static_cast<int64_t>(receivedMessageCountPerSecond));
 
     publishStat("$SYS/broker/load/messages/sent/total", sentMessageCount);
-    publishStat("$SYS/broker/load/messages/sent/persecond", sentMessageCountPerSecond);
+    publishStat("$SYS/broker/load/messages/sent/persecond", static_cast<int64_t>(sentMessageCountPerSecond));
 
     publishStat("$SYS/broker/load/messages/set_retained/total", retainedMessagesSetCount);
-    publishStat("$SYS/broker/load/messages/set_retained/persecond", retainedMessagesSetPerSecond);
+    publishStat("$SYS/broker/load/messages/set_retained/persecond", static_cast<int64_t>(retainedMessagesSetPerSecond));
 
     publishStat("$SYS/broker/load/aclchecks/read/total", aclReadCheckCount);
-    publishStat("$SYS/broker/load/aclchecks/read/persecond", aclReadChecksPerSecond);
+    publishStat("$SYS/broker/load/aclchecks/read/persecond", static_cast<int64_t>(aclReadChecksPerSecond));
 
     publishStat("$SYS/broker/load/aclchecks/write/total", aclWriteCheckCount);
-    publishStat("$SYS/broker/load/aclchecks/write/persecond", aclWriteChecksPerSecond);
+    publishStat("$SYS/broker/load/aclchecks/write/persecond", static_cast<int64_t>(aclWriteChecksPerSecond));
 
     publishStat("$SYS/broker/load/aclchecks/subscribe/total", aclSubscribeCheckCount);
-    publishStat("$SYS/broker/load/aclchecks/subscribe/persecond", aclSubscribeChecksPerSecond);
+    publishStat("$SYS/broker/load/aclchecks/subscribe/persecond", static_cast<int64_t>(aclSubscribeChecksPerSecond));
 
     publishStat("$SYS/broker/load/aclchecks/registerwill/total", aclRegisterWillCheckCount);
-    publishStat("$SYS/broker/load/aclchecks/registerwill/persecond", aclRegisterWillChecksPerSecond);
+    publishStat("$SYS/broker/load/aclchecks/registerwill/persecond", static_cast<int64_t>(aclRegisterWillChecksPerSecond));
 
-    std::shared_ptr<SubscriptionStore> subscriptionStore = globals->subscriptionStore;
+    publishStat("$SYS/broker/retained messages/count", globals->subscriptionStore.getRetainedMessageCount());
+    publishStat("$SYS/broker/retained messages/node_count", globals->subscriptionStore.getRetainedNodeCount());
 
-    publishStat("$SYS/broker/retained messages/count", subscriptionStore->getRetainedMessageCount());
+    publishStat("$SYS/broker/sessions/total", globals->subscriptionStore.getSessionCount());
 
-    publishStat("$SYS/broker/sessions/total", subscriptionStore->getSessionCount());
-
-    publishStat("$SYS/broker/subscriptions/count", subscriptionStore->getSubscriptionCount());
+    publishStat("$SYS/broker/subscriptions/count", globals->subscriptionStore.getSubscriptionCount());
 
     for (auto &pair : globals->stats.getExtras())
     {
-        Publish p(pair.first, pair.second, 0);
-        publishWithAcl(p);
+        publishStat(pair.first, pair.second);
     }
 }
 
-void ThreadData::publishStat(const std::string &topic, uint64_t n)
+void ThreadData::publishStat(const std::string &topic, int64_t n)
 {
     const std::string payload = std::to_string(n);
+    publishStat(topic, payload);
+}
+
+void ThreadData::publishStat(const std::string &topic, const std::string &payload)
+{
     Publish p(topic, payload, 0);
+    p.setExpireAfter(60);
     publishWithAcl(p, true);
 }
 
@@ -577,10 +600,8 @@ void ThreadData::publishBridgeState(std::shared_ptr<BridgeState> bridge, bool co
         ss << "$SYS/broker/bridge/" << bridge->c.clientidPrefix << "/connected";
         const std::string topic = ss.str();
 
-        globals->stats.setExtra(topic, payload);
-
-        Publish p(topic, payload, 0);
-        publishWithAcl(p, true);
+        globals->stats.setExtra(topic, payload, false);
+        publishStat(topic, payload);
     }
 
     {
@@ -588,17 +609,16 @@ void ThreadData::publishBridgeState(std::shared_ptr<BridgeState> bridge, bool co
         const std::string message = error.value_or(message_on_no_error);
         const std::string topic = "$SYS/broker/bridge/" + bridge->c.clientidPrefix + "/connection_status";
 
-        globals->stats.setExtra(topic, message);
-        Publish p(topic, message, 0);
-        publishWithAcl(p, true);
+        globals->stats.setExtra(topic, message, false);
+        publishStat(topic, message);
     }
 }
 
 void ThreadData::queueSettingRetainedMessage(const Publish &p, const std::vector<std::string> &subtopics, const std::chrono::time_point<std::chrono::steady_clock> limit)
 {
     assert(pthread_self() == thread_id);
-    const bool wakeup_required = this->queuedRetainedMessages.empty();
-    this->queuedRetainedMessages.emplace_front(p, subtopics, limit);
+    const bool wakeup_required = priv->queuedRetainedMessages.empty();
+    priv->queuedRetainedMessages.emplace_front(p, subtopics, limit);
     this->deferredRetainedMessagesSet.inc(1);
 
     if (wakeup_required)
@@ -610,11 +630,10 @@ void ThreadData::publishWithAcl(Publish &pub, bool setRetain)
     authentication.aclCheck(pub, pub.payload, AclAccess::write);
 
     PublishCopyFactory factory(&pub);
-    std::shared_ptr<SubscriptionStore> subscriptionStore = globals->subscriptionStore;
-    subscriptionStore->queuePacketAtSubscribers(factory, "", {}, true);
+    globals->subscriptionStore.queuePacketAtSubscribers(factory, "", {}, true);
 
     if (setRetain)
-        subscriptionStore->setRetainedMessage(pub, factory.getSubtopics());
+        globals->subscriptionStore.setRetainedMessage(pub, factory.getSubtopics());
 }
 
 /**
@@ -623,7 +642,7 @@ void ThreadData::publishWithAcl(Publish &pub, bool setRetain)
  */
 void ThreadData::sendQueuedWills()
 {
-    globals->subscriptionStore->sendQueuedWillMessages();
+    globals->subscriptionStore.sendQueuedWillMessages();
 }
 
 /**
@@ -632,12 +651,12 @@ void ThreadData::sendQueuedWills()
  */
 void ThreadData::removeExpiredSessions()
 {
-    globals->subscriptionStore->removeExpiredSessionsClients();
+    globals->subscriptionStore.removeExpiredSessionsClients();
 }
 
 void ThreadData::purgeSubscriptionTree()
 {
-    bool done = globals->subscriptionStore->purgeSubscriptionTree();
+    bool done = globals->subscriptionStore.purgeSubscriptionTree();
 
     if (!done)
     {
@@ -652,7 +671,7 @@ void ThreadData::purgeSubscriptionTree()
  */
 void ThreadData::removeExpiredRetainedMessages()
 {
-    bool done = globals->subscriptionStore->expireRetainedMessages();
+    bool done = globals->subscriptionStore.expireRetainedMessages();
 
     if (!done)
     {
@@ -668,9 +687,9 @@ void ThreadData::removeExpiredRetainedMessages()
 
 void ThreadData::sendAllWills()
 {
-    auto clients_locked = clients.lock();
+    assert(pthread_self() == thread_id);
 
-    for(auto &pair : clients_locked->by_fd)
+    for(auto &pair : priv->clients.by_fd)
     {
         std::shared_ptr<Client> &c = pair.second;
         c->sendOrQueueWill();
@@ -681,16 +700,15 @@ void ThreadData::sendAllWills()
 
 void ThreadData::sendAllDisconnects()
 {
+    assert(pthread_self() == thread_id);
+
     std::vector<std::shared_ptr<Client>> clientsFound;
+    clientsFound.reserve(priv->clients.by_fd.size());
 
+    // We collect them first, so we are sure they are all added to 'disconnectingClients'.
+    for(auto &pair : priv->clients.by_fd)
     {
-        auto clients_locked = clients.lock();
-        clientsFound.reserve(clients_locked->by_fd.size());
-
-        for(auto &pair : clients_locked->by_fd)
-        {
-            clientsFound.push_back(pair.second);
-        }
+        clientsFound.push_back(pair.second);
     }
 
     for (std::shared_ptr<Client> &c : clientsFound)
@@ -701,7 +719,7 @@ void ThreadData::sendAllDisconnects()
     auto queued_collect_disconnecting_clients = [clientsFound, this](){
         for (const std::shared_ptr<Client> &c : clientsFound)
         {
-            this->disconnectingClients.push_back(c);
+            pub->disconnectingClients.push_back(c);
         }
 
         uint64_t one = 1;
@@ -712,55 +730,29 @@ void ThreadData::sendAllDisconnects()
 
 void ThreadData::removeQueuedClients()
 {
-    // Using shared pointers to have a claiming reference in case we lose the clients between the two locks.
-    std::vector<std::shared_ptr<Client>> clients;
+    assert(pthread_self() == thread_id);
 
+    for (const std::weak_ptr<Client> &c : priv->clientsQueuedForRemoving)
     {
-        auto locked_clients_to_remove = clientsQueuedForRemoving.lock();
+        std::shared_ptr<Client> client = c.lock();
 
-        for (const std::weak_ptr<Client> &c : *locked_clients_to_remove)
+        if (!client)
+            continue;
+
+        const int fd = client->getFd();
+        auto pos = priv->clients.by_fd.find(fd);
+        if (pos != priv->clients.by_fd.end() && pos->second == client)
         {
-            std::shared_ptr<Client> client = c.lock();
-            if (client)
-            {
-                clients.push_back(client);
-            }
-        }
-
-        locked_clients_to_remove->clear();
-    }
-
-    {
-        auto clients_locked = this->clients.lock();
-        for(const std::shared_ptr<Client> &client : clients)
-        {
-            const int fd = client->getFd();
-            auto pos = clients_locked->by_fd.find(fd);
-            if (pos != clients_locked->by_fd.end() && pos->second == client)
-            {
-                clients_locked->by_fd.erase(pos);
-            }
+            priv->clients.by_fd.erase(pos);
         }
     }
+
+    priv->clientsQueuedForRemoving.clear();
 }
 
 void ThreadData::giveClient(std::shared_ptr<Client> &&client)
 {
-    const int fd = client->getFd();
-
-    // A non-repeating keep-alive check is for when clients do a TCP connect and then nothing else.
-    queueClientNextKeepAliveCheck(client, false);
-
-    {
-        auto clients_locked = clients.lock();
-        clients_locked->by_fd[fd] = std::move(client); // We must give up ownership here, to avoid calling the client destructor in the main thread.
-    }
-
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof (struct epoll_event));
-    ev.data.fd = fd;
-    ev.events = EPOLLIN;
-    check<std::runtime_error>(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, fd, &ev));
+    pub->acceptQueue.giveClient(std::move(client));
 }
 
 void ThreadData::giveBridge(std::shared_ptr<BridgeState> &bridgeState)
@@ -768,55 +760,31 @@ void ThreadData::giveBridge(std::shared_ptr<BridgeState> &bridgeState)
     if (!bridgeState)
         return;
 
-    auto clients_locked = clients.lock();
-
-    auto pos = clients_locked->bridges.find(bridgeState->c.clientidPrefix);
-
-    if (pos != clients_locked->bridges.end())
-    {
-        std::shared_ptr<BridgeState> &existingState = pos->second;
-
-        if (!existingState)
-            existingState = bridgeState;
-        else
-        {
-            if (existingState->c != bridgeState->c)
-            {
-                logger->log(LOG_NOTICE) << "Bridge '" << existingState->c.clientidPrefix << "' has changed. Reconnecting.";
-                existingState = bridgeState;
-            }
-        }
-    }
-    else
-    {
-        clients_locked->bridges[bridgeState->c.clientidPrefix] = bridgeState;
-    }
+    pub->acceptQueue.giveBridge(std::move(bridgeState));
 }
 
 void ThreadData::removeBridgeQueued(const BridgeConfig &bridgeConfig, const std::string &reason)
 {
     auto f = std::bind(&ThreadData::removeBridge, this, bridgeConfig, reason);
-    auto task_queue_locked = taskQueue.lock();
-    task_queue_locked->push_back(f);
-    wakeUpThread();
+    addImmediateTask(f);
 }
 
 void ThreadData::removeBridge(const BridgeConfig &bridgeConfig, const std::string &reason)
 {
-    auto clients_locked = clients.lock();
+    assert(pthread_self() == thread_id);
 
-    auto pos = clients_locked->bridges.find(bridgeConfig.clientidPrefix);
+    auto pos = priv->clients.bridges.find(bridgeConfig.clientidPrefix);
 
-    if (pos == clients_locked->bridges.end())
+    if (pos == priv->clients.bridges.end())
         return;
 
     std::shared_ptr<BridgeState> bridge = pos->second;
-    clients_locked->bridges.erase(pos);
+    priv->clients.bridges.erase(pos);
 
     if (!bridge)
         return;
 
-    std::shared_ptr<Session> session = bridge->session.lock();
+    std::shared_ptr<Session> session = bridge->session->lock();
 
     if (!session)
         return;
@@ -833,18 +801,74 @@ void ThreadData::removeBridge(const BridgeConfig &bridgeConfig, const std::strin
     removeClientQueued(client);
 }
 
+void ThreadData::acceptPendingClients()
+{
+    assert(pthread_self() == thread_id);
+
+    std::vector<std::shared_ptr<Client>> clientsToAccept = pub->acceptQueue.takeClients();
+
+    for (std::shared_ptr<Client> &client : clientsToAccept)
+    {
+        if (!client)
+            continue;
+
+        const int fd = client->getFd();
+
+        // A non-repeating keep-alive check is for when clients do a TCP connect and then nothing else.
+        queueClientNextKeepAliveCheck(client, false);
+
+        client->addToEpoll(EPOLLIN);
+        priv->clients.by_fd[fd] = std::move(client);
+    }
+}
+
+void ThreadData::acceptPendingBridges()
+{
+    assert(pthread_self() == thread_id);
+
+    std::vector<std::shared_ptr<BridgeState>> bridgesToAccept = pub->acceptQueue.takeBridges();
+
+    for (std::shared_ptr<BridgeState> &bridgeState : bridgesToAccept)
+    {
+        bridgeState->resetThreadOwners();
+
+        auto pos = priv->clients.bridges.find(bridgeState->c.clientidPrefix);
+
+        if (pos != priv->clients.bridges.end())
+        {
+            std::shared_ptr<BridgeState> &existingState = pos->second;
+
+            if (!existingState)
+                existingState = bridgeState;
+            else
+            {
+                if (existingState->c != bridgeState->c)
+                {
+                    logger->log(LOG_NOTICE) << "Bridge '" << existingState->c.clientidPrefix << "' has changed. Reconnecting.";
+                    existingState = bridgeState;
+                }
+            }
+        }
+        else
+        {
+            priv->clients.bridges[bridgeState->c.clientidPrefix] = bridgeState;
+        }
+    }
+}
+
+void ThreadData::clear()
+{
+    pub.emplace();
+    priv.emplace();
+}
+
 void ThreadData::setQueuedRetainedMessages()
 {
-    if (this->queuedRetainedMessages.empty())
+    if (priv->queuedRetainedMessages.empty())
         return;
 
-    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
-
-    if (!store)
-        return;
-
-    auto _pos = this->queuedRetainedMessages.begin();
-    while (_pos != this->queuedRetainedMessages.end())
+    auto _pos = priv->queuedRetainedMessages.begin();
+    while (_pos != priv->queuedRetainedMessages.end())
     {
         auto cur = _pos;
         _pos++;
@@ -856,9 +880,9 @@ void ThreadData::setQueuedRetainedMessages()
             deferredRetainedMessagesSetTimeout.inc(1);
         }
 
-        if (store->setRetainedMessage(cur->p, cur->subtopics, try_lock_fail))
+        if (globals->subscriptionStore.setRetainedMessage(cur->p, cur->subtopics, try_lock_fail))
         {
-            this->queuedRetainedMessages.erase(cur);
+            priv->queuedRetainedMessages.erase(cur);
             continue;
         }
         else
@@ -871,12 +895,12 @@ void ThreadData::setQueuedRetainedMessages()
 
 bool ThreadData::queuedRetainedMessagesEmpty() const
 {
-    return queuedRetainedMessages.empty();
+    return priv->queuedRetainedMessages.empty();
 }
 
 void ThreadData::clearQueuedRetainedMessages()
 {
-    queuedRetainedMessages.clear();
+    priv->queuedRetainedMessages.clear();
 }
 
 void ThreadData::queueInternalHeartbeat()
@@ -890,7 +914,7 @@ void ThreadData::queueInternalHeartbeat()
 
     {
         auto bound = std::bind(f, std::chrono::steady_clock::now());
-        auto task_queue_locked = taskQueue.lock();
+        auto task_queue_locked = pub->taskQueue.lock();
         task_queue_locked->push_back(bound);
     }
 
@@ -899,11 +923,11 @@ void ThreadData::queueInternalHeartbeat()
 
 std::shared_ptr<Client> ThreadData::getClient(int fd)
 {
-    auto clients_locked = clients.lock();
+    assert(pthread_self() == thread_id);
 
-    auto pos = clients_locked->by_fd.find(fd);
+    auto pos = priv->clients.by_fd.find(fd);
 
-    if (pos == clients_locked->by_fd.end())
+    if (pos == priv->clients.by_fd.end())
         return std::shared_ptr<Client>();
 
     return pos->second;
@@ -911,59 +935,55 @@ std::shared_ptr<Client> ThreadData::getClient(int fd)
 
 void ThreadData::removeClientQueued(const std::shared_ptr<Client> &client)
 {
-    // This is for same-thread calling, to avoid the calling thread to be slower and ending up with
+    // This is for same-thread calling, to avoid the calling side ending up with
     // the last reference on the shared pointer to client.
     assert(pthread_self() == thread_id);
 
     bool wakeUpNeeded = true;
 
-    {
-        auto locked_clients_to_remove = clientsQueuedForRemoving.lock();
-        wakeUpNeeded = locked_clients_to_remove->empty();
-        locked_clients_to_remove->push_front(client);
-    }
+    wakeUpNeeded = priv->clientsQueuedForRemoving.empty();
+    priv->clientsQueuedForRemoving.push_front(client);
 
     if (wakeUpNeeded)
     {
         auto f = std::bind(&ThreadData::removeQueuedClients, this);
-        auto task_queue_locked = taskQueue.lock();
+        auto task_queue_locked = pub->taskQueue.lock();
         task_queue_locked->push_back(f);
 
         wakeUpThread();
     }
 }
 
-void ThreadData::removeClientQueued(int fd)
+void ThreadData::removeClientQueued(int fd, const Client *client, const std::string &reason)
 {
-    bool wakeUpNeeded = true;
-    std::shared_ptr<Client> clientFound;
+    auto f = [this, fd, client, reason] {
+        bool wakeUpNeeded = true;
+        std::shared_ptr<Client> clientFound;
 
-    {
-        auto clients_locked = clients.lock();
-        auto client_it = clients_locked->by_fd.find(fd);
-        if (client_it != clients_locked->by_fd.end())
+        auto client_it = priv->clients.by_fd.find(fd);
+        if (client_it != priv->clients.by_fd.end())
         {
             clientFound = client_it->second;
         }
-    }
 
-    if (clientFound)
-    {
-        {
-            auto locked_clients_to_remove = clientsQueuedForRemoving.lock();
-            wakeUpNeeded = locked_clients_to_remove->empty();
-            locked_clients_to_remove->push_front(std::move(clientFound));
-        }
+        // Raw client pointer only for checking; don't dereference.
+        if (!clientFound || clientFound.get() != client)
+            return;
 
-        if (wakeUpNeeded)
-        {
-            auto f = std::bind(&ThreadData::removeQueuedClients, this);
-            auto task_queue_locked = taskQueue.lock();
-            task_queue_locked->push_back(f);
+        if (!reason.empty())
+            clientFound->setDisconnectReason(reason);
 
-            wakeUpThread();
-        }
-    }
+        wakeUpNeeded = priv->clientsQueuedForRemoving.empty();
+        priv->clientsQueuedForRemoving.push_front(std::move(clientFound));
+
+        if (!wakeUpNeeded)
+            return;
+
+        auto f = std::bind(&ThreadData::removeQueuedClients, this);
+        addImmediateTask(f);
+    };
+
+    addImmediateTask(f);
 }
 
 void ThreadData::removeClient(std::shared_ptr<Client> client)
@@ -976,10 +996,9 @@ void ThreadData::removeClient(std::shared_ptr<Client> client)
 
     client->setDisconnectStage(DisconnectStage::Now);
 
-    auto clients_locked = clients.lock();
-    auto pos = clients_locked->by_fd.find(client->getFd());
-    if (pos != clients_locked->by_fd.end() && pos->second == client)
-        clients_locked->by_fd.erase(pos);
+    auto pos = priv->clients.by_fd.find(client->getFd());
+    if (pos != priv->clients.by_fd.end() && pos->second == client)
+        priv->clients.by_fd.erase(pos);
 }
 
 void ThreadData::serverInitiatedDisconnect(std::shared_ptr<Client> &&client, ReasonCodes reason, const std::string &reason_text)
@@ -1007,12 +1026,27 @@ void ThreadData::serverInitiatedDisconnect(const std::shared_ptr<Client> &client
     auto f = [client, reason, reason_text, this]() {
         if (!reason_text.empty())
             client->setDisconnectReason(reason_text);
-        client->setDisconnectReason("Server initiating disconnect with reason: " + reasonCodeToString(reason));
+
+        ReasonCodes new_reason = reason;
+        std::string code_to_text;
+
+        if (client->getClientType() == ClientType::LocalBridge && reason == ReasonCodes::ServerShuttingDown)
+        {
+            code_to_text = "sending disconnect to server";
+            new_reason = ReasonCodes::Success;
+        }
+
+        if (code_to_text.empty())
+        {
+            code_to_text = reasonCodeToString(reason);
+        }
+
+        client->setDisconnectReason(code_to_text);
 
         if (client->getProtocolVersion() >= ProtocolVersion::Mqtt5)
         {
             client->setDisconnectStage(DisconnectStage::SendPendingAppData);
-            Disconnect d(ProtocolVersion::Mqtt5, reason);
+            Disconnect d(ProtocolVersion::Mqtt5, new_reason);
             client->writeMqttPacket(d);
         }
         else
@@ -1027,7 +1061,7 @@ void ThreadData::serverInitiatedDisconnect(const std::shared_ptr<Client> &client
 
 void ThreadData::queueDoKeepAliveCheck()
 {
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&ThreadData::doKeepAliveCheck, this);
     task_queue_locked->push_back(f);
@@ -1037,7 +1071,7 @@ void ThreadData::queueDoKeepAliveCheck()
 
 void ThreadData::queueQuit()
 {
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&ThreadData::quit, this);
     task_queue_locked->push_back(f);
@@ -1049,7 +1083,7 @@ void ThreadData::queueQuit()
 
 void ThreadData::queuePasswdFileReload()
 {
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&Authentication::loadMosquittoPasswordFile, &authentication);
     task_queue_locked->push_back(f);
@@ -1060,15 +1094,19 @@ void ThreadData::queuePasswdFileReload()
     wakeUpThread();
 }
 
-int ThreadData::getNrOfClients()
+size_t ThreadData::getNrOfClients()
 {
-    auto clients_locked = clients.lock();
-    return clients_locked->by_fd.size();
+    return this->clientCount.load(std::memory_order_relaxed);
+}
+
+void ThreadData::updateNrOfClients()
+{
+    this->clientCount.store(priv->clients.by_fd.size(), std::memory_order_relaxed);
 }
 
 void ThreadData::queuepluginPeriodicEvent()
 {
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&ThreadData::pluginPeriodicEvent, this);
     task_queue_locked->push_back(f);
@@ -1083,7 +1121,7 @@ void ThreadData::pluginPeriodicEvent()
 
 void ThreadData::queueSendWills()
 {
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&ThreadData::sendAllWills, this);
     task_queue_locked->push_back(f);
@@ -1093,7 +1131,7 @@ void ThreadData::queueSendWills()
 
 void ThreadData::queueSendDisconnects()
 {
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&ThreadData::sendAllDisconnects, this);
     task_queue_locked->push_back(f);
@@ -1104,17 +1142,16 @@ void ThreadData::queueSendDisconnects()
 void ThreadData::pollExternalFd(int fd, uint32_t events, const std::weak_ptr<void> &p)
 {
     int mode = EPOLL_CTL_MOD;
-    auto pos = externalFds.find(fd);
-    if (pos == externalFds.end())
+    auto pos = pub->externalFds.find(fd);
+    if (pos == pub->externalFds.end())
     {
         mode = EPOLL_CTL_ADD;
     }
 
     if (mode == EPOLL_CTL_ADD || !p.expired())
-        externalFds[fd] = p;
+        pub->externalFds[fd] = p;
 
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof (struct epoll_event));
+    struct epoll_event ev {};
     ev.data.fd = fd;
     ev.events = events;
     check<std::runtime_error>(epoll_ctl(this->epollfd.get(), mode, fd, &ev));
@@ -1122,7 +1159,7 @@ void ThreadData::pollExternalFd(int fd, uint32_t events, const std::weak_ptr<voi
 
 void ThreadData::pollExternalRemove(int fd)
 {
-    this->externalFds.erase(fd);
+    pub->externalFds.erase(fd);
     if (epoll_ctl(this->epollfd.get(), EPOLL_CTL_DEL, fd, NULL) != 0)
     {
         Logger *logger = Logger::getInstance();
@@ -1132,12 +1169,12 @@ void ThreadData::pollExternalRemove(int fd)
 
 uint32_t ThreadData::addDelayedTask(std::function<void ()> f, uint32_t delayMs)
 {
-    return delayedTasks.addTask(f, delayMs);
+    return pub->delayedTasks.addTask(f, delayMs);
 }
 
 void ThreadData::removeDelayedTask(uint32_t id)
 {
-    delayedTasks.eraseTask(id);
+    pub->delayedTasks.eraseTask(id);
 }
 
 void ThreadData::addImmediateTask(std::function<void ()> f)
@@ -1145,7 +1182,7 @@ void ThreadData::addImmediateTask(std::function<void ()> f)
     bool wakeupNeeded = true;
 
     {
-        auto task_queue_locked = taskQueue.lock();
+        auto task_queue_locked = pub->taskQueue.lock();
         wakeupNeeded = task_queue_locked->empty();
         task_queue_locked->push_back(f);
     }
@@ -1156,8 +1193,38 @@ void ThreadData::addImmediateTask(std::function<void ()> f)
     }
 }
 
+void ThreadData::performAllImmediateTasks()
+{
+    uint64_t eventfd_value = 0;
+    if (read(taskEventFd, &eventfd_value, sizeof(uint64_t)) < 0)
+        logger->log(LOG_ERROR) << "Error reading taskEventFd: " << strerror(errno);
+
+    std::list<std::function<void()>> copiedTasks;
+
+    {
+        auto task_queue_locked = pub->taskQueue.lock();
+        copiedTasks = std::move(*task_queue_locked);
+        task_queue_locked->clear();
+    }
+
+    for(auto &f : copiedTasks)
+    {
+        try
+        {
+            f();
+        }
+        catch (std::exception &ex)
+        {
+            Logger *logger = Logger::getInstance();
+            logger->logf(LOG_ERR, "Error in queued task: %s", ex.what());
+        }
+    }
+}
+
 void ThreadData::doKeepAliveCheck()
 {
+    assert(pthread_self() == thread_id);
+
     logger->logf(LOG_DEBUG, "doKeepAliveCheck in thread %d", threadnr);
 
     const std::chrono::seconds now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch());
@@ -1176,12 +1243,10 @@ void ThreadData::doKeepAliveCheck()
         {
             logger->logf(LOG_DEBUG, "Checking clients with pending keep-alive checks in thread %d", threadnr);
 
-            auto queued_checks_locked = queuedKeepAliveChecks.lock();
+            slotsTotal = priv->queuedKeepAliveChecks.size();
 
-            slotsTotal = queued_checks_locked->size();
-
-            auto pos = queued_checks_locked->begin();
-            while (pos != queued_checks_locked->end())
+            auto pos = priv->queuedKeepAliveChecks.begin();
+            while (pos != priv->queuedKeepAliveChecks.end())
             {
                 const std::chrono::seconds &doCheckAt = pos->first;
 
@@ -1215,26 +1280,23 @@ void ThreadData::doKeepAliveCheck()
                     }
                 }
 
-                pos = queued_checks_locked->erase(pos);
+                pos = priv->queuedKeepAliveChecks.erase(pos);
             }
 
             for (std::shared_ptr<Client> &c : clientsToRecheck)
             {
                 c->resetBuffersIfEligible();
-                queueClientNextKeepAliveCheck(c, true, queued_checks_locked);
+                queueClientNextKeepAliveCheck(c, true);
             }
         }
 
         logger->logf(LOG_DEBUG, "Checked %d clients in %d of %d keep-alive slots in thread %d", clientsChecked, slotsProcessed, slotsTotal, threadnr);
 
-        {
-            auto clients_locked = clients.lock();
 
-            for (std::shared_ptr<Client> c : clientsToRemove)
-            {
-                c->setDisconnectReason("Keep-alive expired: " + c->getKeepAliveInfoString());
-                clients_locked->by_fd.erase(c->getFd());
-            }
+        for (std::shared_ptr<Client> c : clientsToRemove)
+        {
+            c->setDisconnectReason("Keep-alive expired: " + c->getKeepAliveInfoString());
+            priv->clients.by_fd.erase(c->getFd());
         }
     }
     catch (std::exception &ex)
@@ -1259,6 +1321,8 @@ void ThreadData::cleanupplugin()
 
 void ThreadData::reload(const Settings &settings)
 {
+    assert(pthread_self() == thread_id);
+
     logger->logf(LOG_DEBUG, "Doing reload in thread %d", threadnr);
 
     try
@@ -1266,18 +1330,14 @@ void ThreadData::reload(const Settings &settings)
         // Because the auth plugin has a reference to it, it will also be updated.
         settingsLocalCopy = settings;
 
+        for (auto &pair : priv->clients.bridges)
         {
-            auto clients_locked = clients.lock();
+            std::shared_ptr<BridgeState> b = pair.second;
 
-            for (auto &pair : clients_locked->bridges)
-            {
-                std::shared_ptr<BridgeState> b = pair.second;
+            if (!b)
+                continue;
 
-                if (!b)
-                    continue;
-
-                b->initSSL(true);
-            }
+            b->initSSL(true);
         }
 
         authentication.securityCleanup(true);
@@ -1291,7 +1351,7 @@ void ThreadData::reload(const Settings &settings)
 
 void ThreadData::queueReload(const Settings &settings)
 {
-    auto task_queue_locked = taskQueue.lock();
+    auto task_queue_locked = pub->taskQueue.lock();
 
     auto f = std::bind(&ThreadData::reload, this, settings);
     task_queue_locked->push_back(f);
@@ -1306,8 +1366,10 @@ void ThreadData::wakeUpThread()
 }
 
 
-ThreadDataOwner::ThreadDataOwner(int threadnr, const Settings &settings, const std::shared_ptr<PluginLoader> &pluginLoader) :
-    td(std::make_shared<ThreadData>(threadnr, settings, pluginLoader))
+ThreadDataOwner::ThreadDataOwner(int threadnr, const Settings &settings, const std::shared_ptr<PluginLoader> &pluginLoader, const std::weak_ptr<MainApp> mainApp) :
+    threadnr(threadnr),
+    td(std::make_shared<ThreadData>(threadnr, settings, pluginLoader, mainApp)),
+    td_weak(td)
 {
 
 }
@@ -1319,16 +1381,7 @@ ThreadDataOwner::~ThreadDataOwner()
 
 void ThreadDataOwner::start()
 {
-    this->thread = std::thread(&do_thread_work, td);
-
-    pthread_t native = this->thread.native_handle();
-    td->thread_id = native;
-    std::ostringstream threadName;
-    threadName << "FlashMQ T " << td->threadnr;
-    threadName.flush();
-    std::string name = threadName.str();
-    const char *c_str = name.c_str();
-    pthread_setname_np(native, c_str);
+    this->thread = std::thread(&do_thread_work, std::move(td));
 }
 
 void ThreadDataOwner::waitForQuit()
@@ -1337,12 +1390,59 @@ void ThreadDataOwner::waitForQuit()
         thread.join();
 }
 
-ThreadData *ThreadDataOwner::operator->() const
-{
-    return td.get();
-}
-
 std::shared_ptr<ThreadData> ThreadDataOwner::getThreadData() const
 {
-    return td;
+    auto result = td_weak.lock();
+    if (!result)
+        throw std::runtime_error("ThreadDataOwner::getThreadData() null");
+    return result;
 }
+
+bool ThreadDataOwner::running() const
+{
+    auto t = td_weak.lock();
+    if (!t)
+        return false;
+    return t->running;
+}
+
+bool ThreadDataOwner::finished() const
+{
+    auto t = td_weak.lock();
+    if (!t)
+        return true;
+    return t->finished;
+}
+
+bool ThreadDataOwner::notAllWillQueuedButStillRunning() const
+{
+    auto t = td_weak.lock();
+    if (!t)
+        return false;
+    return !t->allWillsQueued && t->running;
+}
+
+std::chrono::milliseconds ThreadDataOwner::getDrift() const
+{
+    auto t = td_weak.lock();
+    if (!t)
+        return std::chrono::milliseconds(0);
+    return t->driftCounter.getAvgDrift();
+}
+
+void ThreadDataOwner::setThreadPrefix(const std::string prefix)
+{
+    auto t = td_weak.lock();
+    if (!t)
+        return;
+
+    t->setThreadPrefix(prefix);
+}
+
+
+
+
+
+
+
+

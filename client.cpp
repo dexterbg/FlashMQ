@@ -43,10 +43,58 @@ AsyncAuthResult::AsyncAuthResult(AuthResult result, const std::string authMethod
 
 }
 
-Client::WriteBuf::WriteBuf(size_t size) :
-    buf(size)
+Client::WriteBuf::WriteBuf(size_t size, uint32_t maxOutgoingPacketSize) :
+    buf(size),
+    maxOutgoingPacketSize(maxOutgoingPacketSize)
 {
 
+}
+
+void Client::WriteBuf::checkPressure(Client *client)
+{
+    const size_t limit = getMaxBufSize();
+    checkPressure(limit, client);
+}
+
+void Client::WriteBuf::checkPressure(const size_t limit, Client *client)
+{
+    if (buf.getCapacity() > std::min<size_t>(limit * 100, 1073741824))
+    {
+        if (!pressuredAt)
+        {
+            client->logFormatStringQueued(LOG_WARNING,
+                "Client '", std::placeholders::_1, "' write buffer size of ", buf.getCapacity(), " is more than 100 times allowed buffer size of ",
+                limit, ". If this persists, client will be disconnected.");
+            pressuredAt = std::chrono::steady_clock::now();
+        }
+        else if (pressuredAt.value() + std::chrono::minutes(3) < std::chrono::steady_clock::now())
+        {
+            const std::string err("Client exceeding 100 times max buf size of " + std::to_string(limit) + " for more than 3 minutes.");
+            throw BadClientException(err);
+        }
+    }
+    else
+    {
+        pressuredAt.reset();
+    }
+}
+
+void Client::WriteBuf::forceResetUnderPressureWhenEmpty()
+{
+    if (!pressuredAt)
+        return;
+
+    if (buf.usedBytes() > 0)
+        return;
+
+    buf.resetCapacity(ThreadGlobals::getSettings()->clientInitialBufferSize);
+    pressuredAt.reset();
+}
+
+uint32_t Client::WriteBuf::getMaxBufSize() const
+{
+    const Settings *settings = ThreadGlobals::getSettings();
+    return maxBufSizeOverride.value_or(settings->clientMaxWriteBufferSize);
 }
 
 /**
@@ -62,29 +110,40 @@ Client::WriteBuf::WriteBuf(size_t size) :
  */
 Client::Client(
         ClientType type, int fd, std::shared_ptr<ThreadData> threadData, FmqSsl &&ssl, ConnectionProtocol connectionProtocol,
-        bool haproxy, const struct sockaddr *addr, const Settings &settings, bool fuzzMode) :
+        HaProxyMode haProxyMode, const struct sockaddr *addr, const Settings &settings, bool fuzzMode) :
     fd(fd),
     fuzzMode(fuzzMode),
-    maxOutgoingPacketSize(settings.maxPacketSize),
     maxIncomingPacketSize(settings.maxPacketSize),
     maxQos(settings.maxQos),
     mqtt3QoSExceedAction(settings.mqtt3QoSExceedAction),
     maxIncomingTopicAliasValue(settings.maxIncomingTopicAliasValue), // Retaining snapshot of current setting, to not confuse clients when the setting changes.
     ioWrapper(std::move(ssl), connectionProtocol, settings.clientInitialBufferSize, this),
     readbuf(settings.clientInitialBufferSize),
-    writebuf(settings.clientInitialBufferSize),
+    writebuf(settings.clientInitialBufferSize, settings.maxPacketSize),
     clientType(type),
-    epoll_fd(threadData ? threadData->getEpollFd() : 0),
+    mHaProxyMode(haProxyMode),
     threadData(threadData),
     addr(addr)
 {
-    ioWrapper.setHaProxy(haproxy);
+    assert(fd == -1 || fd > 2);
 
-    int flags = fcntl(fd, F_GETFL);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (haProxyMode > HaProxyMode::Off)
+        ioWrapper.setHaProxy();
 
-    const std::string haproxy_s = haproxy ? "/HAProxy" : "";
-    const std::string ssl_s = ssl ? "/SSL" : "/Non-SSL";
+    if (fd > -1)
+    {
+        int flags = fcntl(fd, F_GETFL);
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    std::string haproxy_s;
+
+    if (haProxyMode == HaProxyMode::On)
+        haproxy_s = "/HAProxy";
+    else if (haProxyMode >= HaProxyMode::HaProxyClientVerification)
+        haproxy_s = "/HAProxySslClientVerification";
+
+    const std::string ssl_s = this->ioWrapper.isSsl() ? "/SSL" : "/Non-SSL";
     const std::string websocket_s = connectionProtocol == ConnectionProtocol::WebsocketMqtt ? "/Websocket" : "";
 
     transportStr = formatString("TCP%s%s%s", haproxy_s.c_str(), websocket_s.c_str(), ssl_s.c_str());
@@ -99,13 +158,13 @@ Client::Client(
 Client::~Client()
 {
     // Dummy clients, that I sometimes need just because the interface demands it but there's not actually a client, have no thread.
-    if (this->epoll_fd == 0)
+    if (this->epoll_fd < 0)
         return;
 
     if (disconnectReason.empty())
         disconnectReason = "not specified";
 
-    logger->logf(LOG_NOTICE, "Removing client '%s'. Reason(s): %s", repr().c_str(), disconnectReason.c_str());
+    logger->logf(disconnectReasonLogLevel, "Removing client '%s'. Reason(s): %s", repr().c_str(), disconnectReason.c_str());
 
     std::shared_ptr<ThreadData> td = this->threadData.lock();
 
@@ -123,7 +182,26 @@ Client::~Client()
     {
         if (epoll_ctl(this->epoll_fd, EPOLL_CTL_DEL, fd.get(), NULL) != 0)
             logger->logf(LOG_ERR, "Removing fd %d of client '%s' from epoll produced error: %s", fd.get(), repr().c_str(), strerror(errno));
+        this->epoll_fd = -1;
     }
+}
+
+void Client::addToEpoll(uint32_t events)
+{
+    if (this->epoll_fd > -1)
+        return;
+
+    auto owner_thread = threadData.lock();
+
+    if (!owner_thread)
+        return;
+
+    struct epoll_event ev{};
+    ev.data.fd = fd.get();
+    ev.events = events;
+    check<std::runtime_error>(epoll_ctl(owner_thread->getEpollFd(), EPOLL_CTL_ADD, fd.get(), &ev));
+
+    this->epoll_fd = owner_thread->getEpollFd();
 }
 
 bool Client::isSslAccepted() const
@@ -136,20 +214,24 @@ bool Client::isSsl() const
     return ioWrapper.isSsl();
 }
 
-bool Client::needsHaProxyParsing() const
+HaProxyStage Client::readHaProxyData()
 {
-    return ioWrapper.needsHaProxyParsing();
-}
+    assert(this->ioWrapper.getHaProxyStage() != HaProxyStage::DoneOrNotNeeded);
 
-HaProxyConnectionType Client::readHaProxyData()
-{
-    auto result = this->ioWrapper.readHaProxyData(this->fd.get());
-    const std::optional<FMQSockaddr> &new_sock_addr = std::get<std::optional<FMQSockaddr>>(result);
+    if (this->ioWrapper.getHaProxyStage() == HaProxyStage::HeaderPending)
+    {
+        const std::optional<FMQSockaddr> new_sock_addr = this->ioWrapper.readHaProxyHeader(this->fd.get());
 
-    if (new_sock_addr)
-        addr = new_sock_addr.value();
+        if (new_sock_addr)
+            addr = new_sock_addr.value();
+    }
 
-    return std::get<HaProxyConnectionType>(result);
+    if (this->ioWrapper.getHaProxyStage() == HaProxyStage::AdditionalBytesPending)
+    {
+        this->ioWrapper.readHaProxyAdditionalData(this->fd.get());
+    }
+
+    return this->getHaProxyStage();
 }
 
 bool Client::getSslReadWantsWrite() const
@@ -195,7 +277,7 @@ void Client::connectToBridgeTarget(FMQSockaddr addr)
     if (rc < 0)
     {
         if (errno != EINPROGRESS)
-           logger->logf(LOG_ERR, "Client connect error: %s", strerror(errno));
+           logger->logf(LOG_WARNING, "Client connect error: %s", strerror(errno));
         return;
     }
     assert(rc == 0);
@@ -205,7 +287,10 @@ void Client::connectToBridgeTarget(FMQSockaddr addr)
 
 void Client::setMaxBufSizeOverride(uint32_t val)
 {
-    this->maxBufSizeOverride = val;
+    this->maxReadBufSizeOverride = val;
+
+    auto locked = writebuf.lock();
+    locked->maxBufSizeOverride = val;
 }
 
 void Client::startOrContinueSslHandshake()
@@ -257,7 +342,7 @@ DisconnectStage Client::readFdIntoBuffer()
         {
             const Settings *settings = ThreadGlobals::getSettings();
             // I guess I should have just made a 'max buffer size' option, and not distinguish between read/write?
-            const uint32_t maxBufSize = this->maxBufSizeOverride.value_or(settings->clientMaxWriteBufferSize);
+            const uint32_t maxBufSize = this->maxReadBufSizeOverride.value_or(settings->clientMaxWriteBufferSize);
             const uint32_t maxBufOrBigPacketSize= std::max<uint32_t>(this->maxIncomingPacketSize, maxBufSize);
 
             // We always grow for another iteration when there are still decoded websocket/SSL bytes, because epoll doesn't tell us that buffer has data.
@@ -286,6 +371,7 @@ void Client::writeText(const std::string &text)
     assert(ioWrapper.getWebsocketState() == WebsocketState::NotUpgraded);
 
     auto write_buf_locked = writebuf.lock();
+    write_buf_locked->checkPressure(this);
     write_buf_locked->buf.writerange(text.begin(), text.end());
     setReadyForWriting(true, write_buf_locked);
 }
@@ -293,45 +379,49 @@ void Client::writeText(const std::string &text)
 void Client::writePing()
 {
     auto write_buf_locked = writebuf.lock();
+    write_buf_locked->checkPressure(this);
     write_buf_locked->buf.write(0b11000000, 0);
     setReadyForWriting(true, write_buf_locked);
 }
 
 PacketDropReason Client::writeMqttPacket(const MqttPacket &packet)
 {
+    // Warning: this method is called from all threads.
+
+    assert(packet.packetType != PacketType::Reserved);
+
     const size_t packetSize = packet.getSizeIncludingNonPresentHeader();
+
+    auto write_buf_locked = writebuf.lock();
 
     // "Where a Packet is too large to send, the Server MUST discard it without sending it and then behave as if it had completed
     // sending that Application Message [MQTT-3.1.2-25]."
-    if (packetSize > this->maxOutgoingPacketSize)
+    if (packetSize > write_buf_locked->maxOutgoingPacketSize)
     {
         return PacketDropReason::BiggerThanPacketLimit;
     }
 
-    const Settings *settings = ThreadGlobals::getSettings();
-
     // After introducing the client_max_write_buffer_size with low default, this makes it somewhat backwards compatible with the default big packet size.
-    const uint32_t maxBufSize = this->maxBufSizeOverride.value_or(settings->clientMaxWriteBufferSize);
+    const uint32_t maxBufSize { write_buf_locked->getMaxBufSize() };
     const uint32_t growBufMaxTo = std::max<uint32_t>(maxBufSize, packetSize * 2);
-
-    auto write_buf_locked = writebuf.lock();
 
     // Grow as far as we can. We have to make room for one MQTT packet.
     write_buf_locked->buf.ensureFreeSpace(packetSize, growBufMaxTo);
 
-    // And drop a publish when it doesn't fit, even after resizing. This means we do allow pings. And
+    // And drop a publish when it doesn't fit, even after resizing. This means we do allow pings and acks. And
     // QoS packet are queued and limited elsewhere.
     if (packet.packetType == PacketType::PUBLISH && packet.getQos() == 0 && packetSize > write_buf_locked->buf.freeSpace())
     {
         return PacketDropReason::BufferFull;
     }
 
+    write_buf_locked->checkPressure(maxBufSize, this);
+
     packet.readIntoBuf(write_buf_locked->buf);
 
     if (packet.packetType == PacketType::PUBLISH)
     {
-        ThreadData *td = ThreadGlobals::getThreadData().get();
-        td->sentMessageCounter.inc();
+        ThreadGlobals::getThreadData()->sentMessageCounter.inc();
     }
     else if (packet.packetType == PacketType::DISCONNECT)
         setDisconnectStage(DisconnectStage::SendPendingAppData);
@@ -345,6 +435,8 @@ PacketDropReason Client::writeMqttPacketAndBlameThisClient(
     PublishCopyFactory &copyFactory, uint8_t max_qos, uint16_t packet_id, bool retain, uint32_t subscriptionIdentifier,
     const std::optional<std::string> &topic_override)
 {
+    assert(max_qos == 0 || packet_id > 0);
+
     uint16_t topic_alias = 0;
     uint16_t topic_alias_next = 0;
     bool skip_topic = false;
@@ -421,7 +513,10 @@ PacketDropReason Client::writeMqttPacketAndBlameThisClient(const MqttPacket &pac
     {
         std::shared_ptr<ThreadData> td = this->threadData.lock();
         if (td)
-            td->removeClientQueued(fd.get());
+        {
+            const std::string err(ex.what());
+            td->removeClientQueued(fd.get(), this, err);
+        }
 
         return PacketDropReason::ClientError;
     }
@@ -431,6 +526,7 @@ PacketDropReason Client::writeMqttPacketAndBlameThisClient(const MqttPacket &pac
 void Client::writePingResp()
 {
     auto write_buf_locked = writebuf.lock();
+    write_buf_locked->checkPressure(this);
     write_buf_locked->buf.write(0b11010000, 0);
     setReadyForWriting(true, write_buf_locked);
 }
@@ -451,6 +547,7 @@ void Client::writeLoginPacket()
     connectInfo.maxIncomingTopicAliasValue = config->c.maxIncomingTopicAliases;
     connectInfo.bridgeProtocolBit = config->c.bridgeProtocolBit;
     connectInfo.fmq_client_group_id = config->c.getFmqClientGroupId();
+    connectInfo.clientid_prefix = config->c.clientidPrefix;
 
     MqttPacket pack(connectInfo);
     writeMqttPacket(pack);
@@ -481,6 +578,8 @@ void Client::writeBufIntoFd()
             break;
     }
 
+    write_buf_locked->forceResetUnderPressureWhenEmpty();
+
     const bool data_pending = write_buf_locked->buf.usedBytes() > 0 || ioWrapper.hasPendingWrite() || error == IoWrapResult::Wouldblock;
 
     if (this->disconnectStage == DisconnectStage::SendPendingAppData && !data_pending)
@@ -498,13 +597,6 @@ const FMQSockaddr &Client::getAddr() const
 
 std::string Client::repr()
 {
-    std::string bridge;
-
-    if (clientType == ClientType::Mqtt3DefactoBridge)
-        bridge = "Mqtt3Bridge ";
-    else if (clientType == ClientType::LocalBridge)
-        bridge = "LocalBridge ";
-
     std::string transport(this->transportStr);
 
     if (!ssl_version.empty())
@@ -512,12 +604,26 @@ std::string Client::repr()
         transport = transport + " (" + ssl_version + ")";
     }
 
+    if (this->protocolVersion == ProtocolVersion::None)
+    {
+        std::ostringstream oss;
+        oss << "[fd=" << fd.get() << ", transport='" << transport << "', address='" << this->addr.getText() << "']";
+        return oss.str();
+    }
+
+    std::string bridge;
+
+    if (clientType == ClientType::Mqtt3DefactoBridge)
+        bridge = "Mqtt3Bridge ";
+    else if (clientType == ClientType::LocalBridge)
+        bridge = "LocalBridge ";
+
     std::string fmq_client_group_id_part;
 
     if (this->fmq_client_group_id)
     {
         fmq_client_group_id_part.append("fmq_client_group_id='");
-        fmq_client_group_id_part.append(this->fmq_client_group_id.value());
+        fmq_client_group_id_part.append(redact_right(this->fmq_client_group_id.value()));
         fmq_client_group_id_part.append("', ");
     }
 
@@ -630,8 +736,7 @@ void Client::sendOrQueueWill()
     if (!this->willPublish)
         return;
 
-    std::shared_ptr<SubscriptionStore> store = globals->subscriptionStore;
-    store->queueOrSendWillMessage(willPublish, session);
+    globals->subscriptionStore.queueOrSendWillMessage(willPublish, session);
     this->willPublish.reset();
 }
 
@@ -734,6 +839,7 @@ void Client::setBridgeState(std::shared_ptr<BridgeState> bridgeState)
         this->clean_start = bridgeState->c.localCleanStart;
         this->clientid = bridgeState->c.getClientid();
         this->fmq_client_group_id = bridgeState->c.getFmqClientGroupId();
+        this->client_id_prefix = bridgeState->c.clientidPrefix;
         this->username = bridgeState->c.local_username.value_or(std::string());
         this->keepalive = bridgeState->c.keepalive;
         this->addr.setAddressName(bridgeState->c.address);
@@ -774,6 +880,21 @@ void Client::setBridgeConnected()
         this->startOrContinueSslHandshake();
     else
         this->writeLoginPacket();
+}
+
+void Client::detectOutgoingConnectionEstablished()
+{
+    int error = 0;
+    socklen_t optlen = sizeof(int);
+    int rc = getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &optlen);
+
+    if (rc == 0 && error == 0)
+    {
+        setBridgeConnected();
+    }
+
+    if (error > 0 && error != EINPROGRESS)
+        throw BadClientException(strerror(error), LOG_WARNING);
 }
 
 bool Client::getOutgoingConnectionEstablished() const
@@ -831,8 +952,7 @@ void Client::setReadyForWriting(bool val, MutexLocked<WriteBuf> &writebuf)
 
     writebuf->readyForWriting = val;
 
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof (struct epoll_event));
+    struct epoll_event ev {};
     ev.data.fd = fd.get();
     ev.events = readyForReading*EPOLLIN | val*EPOLLOUT;
     check<std::runtime_error>(epoll_ctl(this->epoll_fd, EPOLL_CTL_MOD, fd.get(), &ev));
@@ -859,8 +979,7 @@ void Client::setReadyForReading(bool val)
 
     readyForReading = val;
 
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof (struct epoll_event));
+    struct epoll_event ev {};
     ev.data.fd = fd.get();
 
     {
@@ -954,20 +1073,41 @@ void Client::setClientProperties(
     this->username = username;
     this->connectPacketSeen = connectPacketSeen;
     this->keepalive = keepalive;
-    this->maxOutgoingPacketSize = maxOutgoingPacketSize;
     this->maxOutgoingTopicAliasValue = maxOutgoingTopicAliasValue;
+
+    {
+        auto write_buf_locked = writebuf.lock();
+        write_buf_locked->maxOutgoingPacketSize = maxOutgoingPacketSize;
+    }
 }
 
 void Client::setClientProperties(bool connectPacketSeen, uint16_t keepalive, uint32_t maxOutgoingPacketSize, uint16_t maxOutgoingTopicAliasValue, bool supportsRetained)
 {
-    logger->log(LOG_DEBUG) << "Client '" << repr() << "' properties set: keep_alive=" << keepalive << ", max_outgoing_packet_size=" << maxOutgoingPacketSize
-                           << ", max_outgoing_topic_aliases=" << maxOutgoingTopicAliasValue << ".";
+    if (logger->wouldLog(LOG_DEBUG))
+    {
+        logger->log(LOG_DEBUG) << "Client '" << repr() << "' properties set: keep_alive=" << keepalive << ", max_outgoing_packet_size=" << maxOutgoingPacketSize
+                               << ", max_outgoing_topic_aliases=" << maxOutgoingTopicAliasValue << ".";
+    }
 
     this->connectPacketSeen = connectPacketSeen;
     this->keepalive = keepalive;
-    this->maxOutgoingPacketSize = maxOutgoingPacketSize;
     this->maxOutgoingTopicAliasValue = maxOutgoingTopicAliasValue;
     this->supportsRetained = supportsRetained;
+
+    {
+        auto write_buf_locked = writebuf.lock();
+        write_buf_locked->maxOutgoingPacketSize = maxOutgoingPacketSize;
+    }
+}
+
+void Client::setClientIdPrefix(const std::optional<std::string> &p)
+{
+    assert(!this->client_id_prefix);
+
+    if (p && (p.value().empty() || !startsWith(this->clientid, p.value())))
+        throw ProtocolError("Client ID prefix must a substring of client ID", ReasonCodes::ImplementationSpecificError);
+
+    this->client_id_prefix = p;
 }
 
 void Client::stageWill(WillPublish &&willPublish)
@@ -995,7 +1135,7 @@ std::shared_ptr<Session> Client::getSession()
     return this->session;
 }
 
-void Client::setDisconnectReason(const std::string &reason)
+void Client::setDisconnectReason(const std::string &reason, const int logLevel)
 {
 #ifndef TESTING // Because of testing trickery, we can't assert this in testing.
 #ifndef NDEBUG
@@ -1010,6 +1150,20 @@ void Client::setDisconnectReason(const std::string &reason)
     if (!this->disconnectReason.empty())
         this->disconnectReason += ", ";
     this->disconnectReason.append(reason);
+
+    // Purposefully disallow downgrading it again.
+    if (logLevel > this->disconnectReasonLogLevel)
+        this->disconnectReasonLogLevel = logLevel;
+}
+
+void Client::setDisconnectReasonFromSocketError()
+{
+    int error = 0;
+    socklen_t errlen = sizeof(error);
+    if (getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &errlen) == 0)
+    {
+       setDisconnectReason(strerror(error));
+    }
 }
 
 /**
@@ -1069,6 +1223,11 @@ void Client::clearWill()
         session->clearWill();
 }
 
+std::string Client::getClientIdOrPrefix() const
+{
+    return client_id_prefix.value_or(clientid);
+}
+
 void Client::setClientId(const std::string &id)
 {
     this->clientid = id;
@@ -1112,12 +1271,14 @@ std::optional<std::string> Client::getUsernameFromPeerCertificate()
     if (!asn1_string)
         throw std::runtime_error("Cannot obtain asn1 string from x509 certificate.");
 
+    const auto len = ASN1_STRING_length(asn1_string);
     const unsigned char *str = ASN1_STRING_get0_data(asn1_string);
 
     if (!str)
         throw std::runtime_error("ASN1_STRING_get0_data failed. This should be impossible.");
 
-    std::string username(reinterpret_cast<const char*>(str));
+    std::vector<unsigned char> str_data(str, str + len);
+    std::string username = make_string(str_data, 0, len);
 
     if (!isValidUtf8(username))
         throw ProtocolError("Common name from peer certificate is not valid UTF8.", ReasonCodes::MalformedPacket);
